@@ -1,4 +1,5 @@
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -203,11 +204,20 @@ def conda_lock(tmp_path) -> Path:
     return path
 
 
-def make_channel(root: Path, packages: dict[str, dict[str, tuple[str, list[str]]]]) -> str:
+def make_channel(
+    root: Path,
+    packages: dict[str, dict[str, tuple[str, list[str]]]],
+    timestamps: dict[tuple[str, str], str] | None = None,
+) -> str:
     """Write a local conda channel and return its URL.
 
     ``packages`` maps name -> {version: (build, depends)}; everything is linux-64.
+    ``timestamps`` maps (name, version) -> ISO date of that build.
     """
+    stamps = {
+        key: int(datetime.fromisoformat(day).replace(tzinfo=UTC).timestamp() * 1000)
+        for key, day in (timestamps or {}).items()
+    }
     records = {
         f"{name}-{version}-{build}.conda": {
             "name": name,
@@ -217,6 +227,7 @@ def make_channel(root: Path, packages: dict[str, dict[str, tuple[str, list[str]]
             "depends": depends,
             "subdir": "linux-64",
             "size": 1,
+            **({"timestamp": stamps[name, version]} if (name, version) in stamps else {}),
         }
         for name, versions in packages.items()
         for version, (build, depends) in versions.items()

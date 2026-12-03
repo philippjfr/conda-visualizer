@@ -311,6 +311,13 @@ class Explorer(pn.viewable.Viewer):
             self._graph.param.show_versions, label="Show versions"
         )
         self._changes_only_switch = pmui.Switch.from_param(self.param.changes_only, visible=False)
+        self._stale_months = pmui.IntInput.from_param(
+            self._graph.param.stale_months,
+            label="Stale after (months)",
+            description="After Check latest, packages with no newer release turn red; 0 disables",
+            step=6,
+            sizing_mode="stretch_width",
+        )
         self._latest = pmui.Switch.from_param(
             self._graph.param.show_latest, label="Show newest versions"
         )
@@ -357,7 +364,12 @@ class Explorer(pn.viewable.Viewer):
                     sizing_mode="stretch_width",
                 ),
             ),
-            ("Display", pmui.Column(self._versions, self._latest, sizing_mode="stretch_width")),
+            (
+                "Display",
+                pmui.Column(
+                    self._versions, self._latest, self._stale_months, sizing_mode="stretch_width"
+                ),
+            ),
         ]
         # Looking up and previewing versions solves with py-rattler, which has
         # no Pyodide build and is an optional extra elsewhere.
@@ -373,7 +385,7 @@ class Explorer(pn.viewable.Viewer):
                 )
             )
         else:
-            self._latest.visible = False
+            self._latest.visible = self._stale_months.visible = False
         self._accordion = pmui.Accordion(
             *sections,
             active=[0],
@@ -461,7 +473,7 @@ class Explorer(pn.viewable.Viewer):
         self._focus_chip.param.watch(self._on_clear_focus, "clicks")
         self._export.on_click(self._on_export)
         self._graph.on_dblclick(self._on_dblclick)
-        self._graph.param.watch(self._update_details, ["selected", "highlight"])
+        self._graph.param.watch(self._update_details, ["selected", "highlight", "stale_months"])
         self._graph.param.watch(self._on_isolated, "isolated")
         self._graph.param.watch(self._sync_layout_controls, "layout")
         self._depth.param.watch(self._on_depth_slider, "value_throttled")
@@ -690,7 +702,7 @@ class Explorer(pn.viewable.Viewer):
         name = self._graph.selected
         self._isolate.disabled = not name and not self._graph.isolated
         if full is None or not name or name not in full:
-            self._details.show_environment(full)
+            self._details.show_environment(full, self._graph.stale_months)
             return
         reverse = self.direction == "whoneeds"
         self._details.show_package(
@@ -699,6 +711,7 @@ class Explorer(pn.viewable.Viewer):
             focused=name == self.focus,
             isolated=self._graph.isolated,
             highlight=self._graph.highlight,
+            stale_months=self._graph.stale_months,
         )
 
     def _sync_focus_controls(self):
