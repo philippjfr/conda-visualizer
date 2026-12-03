@@ -274,3 +274,14 @@ def test_newer_version_chip_ignores_marker_scope(prefix):
     explorer._graph.selected = "lib"
     assert explorer._details._latest_chip.visible
     assert "9.0" in explorer._details._latest_chip.label
+
+
+def test_details_list_vendored_copies(venv):
+    explorer = Explorer(source=str(venv))
+    details = explorer._details
+    assert details.dupes.items[0]["name"] == "libgfortran"
+    explorer._graph.selected = "libgfortran"
+    assert details.copies.visible and not details.depends.visible
+    assert [i["name"] for i in details.copies.items] == ["numpy", "scipy"]
+    assert details.copies.items[0]["value"].startswith("5.0.0 · numpy.libs/")
+    assert "2 in 2 packages (2 distinct files)" in details.meta.object

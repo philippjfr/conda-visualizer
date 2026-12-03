@@ -641,3 +641,23 @@ def test_served_app_looks_up_versions_on_load(page, prefix, tmp_path, monkeypatc
     # No button press needed: the versions are already there, with a Refresh beside them.
     expect(page.get_by_role("button", name="Preview change")).to_be_visible()
     expect(page.get_by_role("button", name="Refresh").last).to_be_visible()
+
+
+def test_vendored_library_is_one_node_with_copies(page, venv, monkeypatch):
+    monkeypatch.setattr(app_module, "discovered_environments", lambda: {})
+    explorer = Explorer(source=str(venv))
+    serve_component(page, explorer)
+    wait_for_nodes(page, len(explorer.view))
+    assert cy(page, "cy.$('[kind = \"native\"]').length") == 4
+    assert cy(page, "cy.$id('libgfortran').incomers('node').map(n => n.id()).sort()") == [
+        "numpy",
+        "scipy",
+    ]
+    assert cy(page, "cy.$id('libgfortran').data('duplicated')") == 1
+    assert "2 copies" in cy(page, "cy.$id('libgfortran').data('caption')")
+    expect(page.get_by_text("Vendored more than once")).to_be_visible()
+    # libgfortran is also among the most-needed packages; the duplicates list comes last.
+    page.locator(".pl-name", has_text="libgfortran").last.click()
+    wait_until(lambda: explorer._graph.selected == "libgfortran", page)
+    expect(page.locator(".head", has_text="Bundled by")).to_be_visible()
+    expect(page.locator(".cy-legend")).to_contain_text("Vendored library")

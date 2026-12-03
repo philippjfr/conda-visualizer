@@ -88,6 +88,18 @@ def constraint(name: str, spec: str) -> str:
     return stripped or ("any" if spec else "")
 
 
+KIND_TEXT = {"native": "vendored shared library", "pypi": "PyPI package", "conda": "conda package"}
+
+
+def copies_text(info: dict) -> str:
+    copies = info.get("copies")
+    if not copies:
+        return ""
+    builds = info.get("builds", len(copies))
+    same = "identical" if builds == 1 else f"{builds} distinct files"
+    return f"{len(copies)} in {info.get('vendored_by', len(copies))} packages ({same})"
+
+
 class DetailsPanel(pn.viewable.Viewer):
     """Package details with relations, tree and versions; a summary when nothing is selected.
 
@@ -134,7 +146,11 @@ class DetailsPanel(pn.viewable.Viewer):
         self._depends_head = _html()
         self._whoneeds_head = _html()
         self.tree = _html(margin=(8, 0))
+        self._copies_head = _html(visible=False)
+        self.copies = PackageList(visible=False, **GREEN_BARS)
         self.relations = pmui.Column(
+            self._copies_head,
+            self.copies,
             self._depends_head,
             self.depends,
             self._whoneeds_head,
@@ -176,6 +192,11 @@ class DetailsPanel(pn.viewable.Viewer):
         self.leaves = PackageList(empty="No leaves", **GREEN_BARS)
         self._hubs_head = _html(heading("Most needed", "dependents"), margin=(12, 0, 0, 0))
         self.hubs = PackageList(empty="No dependencies")
+        self._dupes_head = _html(
+            heading("Vendored more than once", "copies"), margin=(12, 0, 0, 0), visible=False
+        )
+        self.dupes = PackageList(visible=False, **GREEN_BARS)
+        self._lists = (self.depends, self.whoneeds, self.copies, self.leaves, self.hubs, self.dupes)
         self._environment = pmui.Column(
             pmui.Typography("Environment", variant="overline", margin=0),
             self._env_title,
@@ -185,11 +206,13 @@ class DetailsPanel(pn.viewable.Viewer):
             self.leaves,
             self._hubs_head,
             self.hubs,
+            self._dupes_head,
+            self.dupes,
             _html(HINT, margin=(16, 0, 0, 0)),
             sizing_mode="stretch_width",
         )
 
-        for lst in (self.depends, self.whoneeds, self.leaves, self.hubs):
+        for lst in self._lists:
             lst.on_select(self._select)
         self._close.on_click(lambda event: self.on_close())
         self._focus_btn.on_click(lambda event: self.on_focus(None if self._focused else self._name))
@@ -218,7 +241,7 @@ class DetailsPanel(pn.viewable.Viewer):
             callback(name)
 
     def set_dark(self, dark: bool) -> None:
-        for lst in (self.depends, self.whoneeds, self.leaves, self.hubs):
+        for lst in self._lists:
             lst.dark_theme = dark
 
     # Package ----------------------------------------------------------------
@@ -247,7 +270,13 @@ class DetailsPanel(pn.viewable.Viewer):
                 "Build",
                 f"<code>{html.escape(str(info['build']))}</code>" if info.get("build") else "",
             ),
-            ("Kind", f"{info['kind']} package" if info.get("kind") else ""),
+            (
+                "Kind",
+                KIND_TEXT.get(info.get("kind"), f"{info.get('kind')} package")
+                if info.get("kind")
+                else "",
+            ),
+            ("Copies", copies_text(info)),
             ("License", html.escape(str(info.get("license") or ""))),
             ("Size", f"{info['size'] / 1e6:.2f} MB" if info.get("size") else ""),
         ]
@@ -272,8 +301,24 @@ class DetailsPanel(pn.viewable.Viewer):
             )
             self.depends.items = depends
             self.whoneeds.items = whoneeds
-            self._depends_head.visible = self.depends.visible = highlight != "whoneeds"
-            self._whoneeds_head.visible = self.whoneeds.visible = highlight != "depends"
+            copies = info.get("copies") or []
+            native = info.get("kind") == "native"
+            self._copies_head.object = heading("Bundled by", "version · path", count=len(copies))
+            self.copies.items = [
+                {
+                    "name": c["package"],
+                    "value": " · ".join(v for v in (c.get("version"), c["path"]) if v),
+                }
+                for c in copies
+            ]
+            self._copies_head.visible = self.copies.visible = native
+            # A vendored library's dependents are exactly its copies, listed above.
+            self._depends_head.visible = self.depends.visible = (
+                highlight != "whoneeds" and not native
+            )
+            self._whoneeds_head.visible = self.whoneeds.visible = (
+                highlight != "depends" and not native
+            )
             self.tree.object = f'<pre class="tree">{html.escape(tree)}</pre>'
             self._focus_btn.param.update(
                 label="Clear focus" if focused else "Focus",
@@ -309,6 +354,13 @@ class DetailsPanel(pn.viewable.Viewer):
                 (len(full.leaves()), "leaves"),
                 (len(full.cycles()), "cycles"),
             )
+            dupes = {
+                n: d["vendored_by"]
+                for n, d in graph.nodes(data=True)
+                if d.get("kind") == "native" and d.get("vendored_by", 0) > 1
+            }
+            self.dupes.items = PackageList.ranked(dupes, limit=8)
+            self._dupes_head.visible = self.dupes.visible = bool(dupes)
             self._env_title.object = name
             self._env_meta.object = f'<div class="meta">{html.escape(meta)}</div>'
             self._tiles.object = (

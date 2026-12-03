@@ -35,6 +35,7 @@ from packaging.markers import UndefinedEnvironmentName
 from packaging.requirements import InvalidRequirement, Requirement
 
 from .graph import DependencyGraph, normalize_pypi, spec_name
+from .vendored import Library, vendored_libraries
 
 #: Running without a local filesystem or conda install: in Pyodide, or while
 #: ``panel convert`` prerenders the browser build.
@@ -154,13 +155,17 @@ class Source:
 
 @dataclass
 class PrefixSource(Source):
-    """An installed environment, read from its ``conda-meta`` directory."""
+    """An installed environment: ``conda-meta`` records plus pip-installed dists.
+
+    A plain virtualenv has no ``conda-meta`` and is read from its dists alone.
+    """
 
     prefix: Path = Path()
     include_pip: bool = True
+    include_vendored: bool = True
 
     def __post_init__(self):
-        self.kind = "prefix"
+        self.kind = "prefix" if (self.prefix / "conda-meta").is_dir() else "venv"
 
     def graph(self, platform=None, environment=None) -> DependencyGraph:
         meta = self.prefix / "conda-meta"
@@ -194,6 +199,7 @@ class PrefixSource(Source):
             for dep in record.get("depends", []):
                 g.add_dependency(name, spec_name(dep), dep)
             pypi_names[normalize_pypi(name)] = name
+        dists = []
         if self.include_pip:
             for dist in self._pip_dists():
                 name = dist["name"]
@@ -206,9 +212,13 @@ class PrefixSource(Source):
                     requested=dist["requested"],
                     requires_dist=dist["requires"],
                 )
+                dists.append((name, dist["path"]))
             _link_pypi(g, pypi_names)
+        if self.include_vendored:
+            add_vendored(g, vendored_libraries(dists))
         if not len(g):
-            raise SourceError(f"No packages found in {meta}")
+            where = meta if meta.is_dir() else self.prefix
+            raise SourceError(f"No packages found in {where}")
         return g.finalize()
 
     def history_specs(self) -> set[str]:
@@ -238,22 +248,51 @@ class PrefixSource(Source):
         return specs
 
     def _pip_dists(self) -> Iterable[dict]:
-        patterns = ("lib/python*/site-packages/*.dist-info", "Lib/site-packages/*.dist-info")
-        for pattern in patterns:
-            for dist in self.prefix.glob(pattern):
-                installer = dist / "INSTALLER"
-                if installer.exists() and installer.read_text().strip() == "conda":
-                    continue
-                try:
-                    meta = HeaderParser().parsestr((dist / "METADATA").read_text())
-                except OSError:
-                    continue
-                yield {
-                    "name": meta["Name"],
-                    "version": meta["Version"],
-                    "requires": meta.get_all("Requires-Dist") or [],
-                    "requested": (dist / "REQUESTED").exists(),
-                }
+        for dist in site_packages_dists(self.prefix):
+            installer = dist / "INSTALLER"
+            if installer.exists() and installer.read_text().strip() == "conda":
+                continue
+            try:
+                meta = HeaderParser().parsestr((dist / "METADATA").read_text())
+            except OSError:
+                continue
+            yield {
+                "name": meta["Name"],
+                "version": meta["Version"],
+                "requires": meta.get_all("Requires-Dist") or [],
+                "requested": (dist / "REQUESTED").exists(),
+                "path": dist,
+            }
+
+
+#: dist-info locations in conda prefixes and virtualenvs on every platform.
+SITE_PACKAGES = ("lib/python*/site-packages", "Lib/site-packages", "lib/site-packages")
+
+
+def site_packages_dists(prefix: Path) -> list[Path]:
+    return sorted(d for pattern in SITE_PACKAGES for d in prefix.glob(f"{pattern}/*.dist-info"))
+
+
+def is_python_env(path: Path) -> bool:
+    """A virtualenv or any prefix with installed dists but no ``conda-meta``."""
+    return (path / "pyvenv.cfg").exists() or bool(site_packages_dists(path))
+
+
+def add_vendored(g: DependencyGraph, libraries: dict[str, Library]) -> None:
+    """One ``native`` node per vendored library, linked from every package bundling it."""
+    for name, library in libraries.items():
+        node = name if name not in g else f"{name} [vendored]"
+        versions = library.versions
+        g.add_package(
+            node,
+            kind="native",
+            version=", ".join(versions) if versions else None,
+            copies=[c.to_dict() for c in library.copies],
+            vendored_by=len(library.packages),
+            builds=library.builds,
+        )
+        for package in library.packages:
+            g.add_dependency(package, node, "vendored")
 
 
 def default_source_path() -> str:
@@ -598,7 +637,7 @@ def open_source(source: str | os.PathLike | bytes, filename: str | None = None) 
     source = str(source)
     path = Path(source).expanduser()
     if path.is_dir():
-        if (path / "conda-meta").is_dir():
+        if (path / "conda-meta").is_dir() or is_python_env(path):
             return PrefixSource(label=str(path), prefix=path)
         for candidate in ("pixi.lock", "conda-lock.yml", "environment.yml"):
             if (path / candidate).exists():
