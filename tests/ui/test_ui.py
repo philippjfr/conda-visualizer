@@ -582,3 +582,34 @@ def test_preview_shows_only_changed_packages_by_default(page, prefix, tmp_path, 
     explorer.changes_only = False
     wait_for_nodes(page, total + 1)
     assert cy(page, "cy.nodes('[change]').length") >= 3
+
+
+def test_environment_picker_options_are_not_clipped_by_the_source_card(page, prefix, monkeypatch):
+    envs = {f"env{i}": str(prefix) for i in range(8)}
+    monkeypatch.setattr(app_module, "discovered_environments", lambda: envs)
+    explorer = Explorer(source=str(prefix))
+    serve_component(page, explorer)
+    wait_for_nodes(page, len(explorer.view))
+    card = page.locator(".MuiCard-root").first
+    card.locator("button").first.click()
+    card.get_by_role("combobox").first.click()
+    listbox = page.get_by_role("listbox")
+    expect(listbox).to_be_visible()
+    card_box, list_box = card.bounding_box(), listbox.bounding_box()
+    assert list_box["y"] + list_box["height"] > card_box["y"] + card_box["height"] + 40
+    # Whatever is drawn just below the card must belong to the list, not to the sidebar
+    # items that follow it. Hit-test through each shadow root down to the real element.
+    hit = page.evaluate(
+        """([x, y]) => {
+          let el = document.elementFromPoint(x, y);
+          while (el && el.shadowRoot) {
+            const inner = el.shadowRoot.elementFromPoint(x, y);
+            if (!inner || inner === el) break;
+            el = inner;
+          }
+          const item = el && el.closest("[role=listbox], [role=option]");
+          return item ? item.getAttribute("role") : el && el.outerHTML.slice(0, 120);
+        }""",
+        [list_box["x"] + 20, card_box["y"] + card_box["height"] + 20],
+    )
+    assert hit in ("listbox", "option"), hit

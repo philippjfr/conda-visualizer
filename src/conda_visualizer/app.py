@@ -335,6 +335,11 @@ class Explorer(pn.viewable.Viewer):
             outlined=True,
             margin=(5, 10),
             sizing_mode="stretch_width",
+            # The environment picker's options open inside the card, whose Paper and Collapse
+            # both hide overflow; collapsed, the Collapse has no height, so nothing leaks. The
+            # z-index keeps the options above the sidebar items that follow.
+            sx={"overflow": "visible", "& .MuiCollapse-root": {"overflow": "visible"}},
+            stylesheets=[":host { position: relative; z-index: 10; }"],
         )
         sections = [
             (
