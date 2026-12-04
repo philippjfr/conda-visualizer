@@ -138,6 +138,11 @@ class Explorer(pn.viewable.Viewer):
 
     full = param.Parameter(default=None, doc="The complete DependencyGraph of the source.")
 
+    check_latest = param.Boolean(
+        default=False,
+        doc="Look up newest versions in the background whenever an environment loads.",
+    )
+
     view = param.Parameter(default=None, doc="The displayed subgraph.")
 
     def __init__(self, **params):
@@ -558,10 +563,23 @@ class Explorer(pn.viewable.Viewer):
                 full=full,
             )
             self._updates.reset(full)
+            self._check_latest_soon()
             if full.warnings:
                 self._show_message("\n".join(full.warnings), "warning")
             else:
                 self._message.visible = False
+
+    def _check_latest_soon(self) -> None:
+        """Look up newest versions in the background, so the Versions tab is ready on first use.
+
+        Skipped without py-rattler (the browser build) and when ``check_latest=False``, so
+        tests and offline use stay offline. Failures show in the sidebar's Versions section.
+        """
+        if rattler is None or not self.check_latest or self.full is None:
+            return
+        if not _in_session():
+            return
+        pn.state.execute(self._updates.check_latest_async, schedule=True)
 
     def _on_plan(self, event):
         self._changes_only_switch.visible = event.new is not None
@@ -786,11 +804,16 @@ class Explorer(pn.viewable.Viewer):
         return self.view.to_json() if self.view is not None else "{}"
 
 
+def _in_session() -> bool:
+    return pn.state.curdoc is not None
+
+
 def create_app(source: str | None = None) -> Explorer:
     args = pn.state.session_args or {}
     if source is None and "source" in args:
         source = args["source"][0].decode()
-    return Explorer(source=source) if source else Explorer()
+    # The served app looks versions up on load; constructing Explorer directly stays offline.
+    return Explorer(source=source, check_latest=True) if source else Explorer(check_latest=True)
 
 
 # Only when this file is the served script; since Panel 1.10 pn.state.served is also

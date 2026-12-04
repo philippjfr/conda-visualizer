@@ -441,7 +441,7 @@ def test_plain_graph_has_no_legend(page):
 def check_latest(page):
     """Open the sidebar's Versions section and look up the newest versions."""
     page.get_by_text("Versions", exact=True).first.click()
-    page.get_by_role("button", name="Check latest").click()
+    page.get_by_role("button", name="Refresh").first.click()
 
 
 def preview_in_details(page, explorer, name):
@@ -475,9 +475,12 @@ def test_explorer_previews_a_version_change(page, prefix, tmp_path, monkeypatch)
     wait_until(lambda: cy(page, "cy.$id('lib').data('latest')") == "2.0", page)
     assert "outdated" in explorer._stats.object
 
+    expect(page.get_by_role("button", name="Preview all")).to_have_count(0)
     preview_in_details(page, explorer, "lib")
     wait_until(lambda: explorer._updates.plan is not None, page)
     wait_until(lambda: cy(page, "cy.$id('lib').data('change')") == "upgrade", page)
+    # The outcome of a single-package preview shows next to its button, in the details.
+    expect(page.locator(".MuiAlert-root", has_text="Preview: lib 2.0")).to_be_visible()
     assert cy(page, "cy.$id('helper').data('change')") == "add"
     assert cy(page, "cy.$id('base').data('change')") == "upgrade"
     expect(page.locator(".cy-legend")).to_contain_text("Upgraded")
@@ -613,3 +616,28 @@ def test_environment_picker_options_are_not_clipped_by_the_source_card(page, pre
         [list_box["x"] + 20, card_box["y"] + card_box["height"] + 20],
     )
     assert hit in ("listbox", "option"), hit
+
+
+def test_served_app_looks_up_versions_on_load(page, prefix, tmp_path, monkeypatch):
+    monkeypatch.setattr(app_module, "discovered_environments", lambda: {})
+    channel = make_channel(
+        tmp_path,
+        {
+            "lib": {"1.5": ("h1", ["base"]), "2.0": ("h1", ["base"])},
+            "base": {"0.1": ("h2", []), "1.0": ("h2", [])},
+        },
+    )
+
+    def build():
+        explorer = Explorer(check_latest=True)
+        explorer._updates.channels = [channel]
+        explorer.source = str(prefix)
+        return explorer
+
+    serve_component(page, build)
+    wait_until(lambda: cy(page, "cy.$id('lib').data('latest')") == "2.0", page)
+    page.locator(".pl-name", has_text="lib").first.click()
+    page.get_by_role("tab", name="Versions").click()
+    # No button press needed: the versions are already there, with a Refresh beside them.
+    expect(page.get_by_role("button", name="Preview change")).to_be_visible()
+    expect(page.get_by_role("button", name="Refresh").last).to_be_visible()

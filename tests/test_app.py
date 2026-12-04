@@ -245,3 +245,32 @@ def test_version_tools_hidden_without_rattler(monkeypatch, prefix):
     assert not explorer._latest.visible
     assert explorer._tab_titles == ["Graph", "Packages", "Leaves", "Cycles"]
     assert explorer._details.tabs._names == ["Relations", "Tree"]
+
+
+def test_explorer_checks_latest_on_load_only_when_asked(prefix, monkeypatch):
+    scheduled = []
+    monkeypatch.setattr(
+        app_module.pn.state, "execute", lambda fn, schedule=False: scheduled.append(fn)
+    )
+    # A served session has a document; plain construction in a test has none.
+    monkeypatch.setattr(app_module, "_in_session", lambda: True)
+    Explorer(source=str(prefix))
+    assert scheduled == []
+    explorer = Explorer(source=str(prefix), check_latest=True)
+    assert scheduled == [explorer._updates.check_latest_async]
+
+
+def test_create_app_checks_latest(prefix, monkeypatch):
+    monkeypatch.setattr(app_module, "Explorer", lambda **kw: kw)
+    assert app_module.create_app(str(prefix)) == {"source": str(prefix), "check_latest": True}
+
+
+def test_newer_version_chip_ignores_marker_scope(prefix):
+    explorer = Explorer(source=str(prefix))
+    full = explorer.full.copy()
+    # Newer version known but unmarked, as for a dependency when marking is limited.
+    full.graph.nodes["lib"].update(latest="9.0", outdated=False)
+    explorer.full = full
+    explorer._graph.selected = "lib"
+    assert explorer._details._latest_chip.visible
+    assert "9.0" in explorer._details._latest_chip.label

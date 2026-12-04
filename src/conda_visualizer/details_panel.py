@@ -13,6 +13,7 @@ import panel_material_ui as pmui
 from .graph import DependencyGraph
 from .package_list import GREEN_BARS, PackageList
 from .theme import GREEN, LILAC
+from .updates import newer_available
 
 #: Shared look for the HTML panes; colors come from the surrounding text so dark mode works.
 CSS = f"""
@@ -236,7 +237,9 @@ class DetailsPanel(pn.viewable.Viewer):
             self._version_chip: info.get("version") or "",
             self._channel_chip: info.get("channel") or "",
             self._requested_chip: "requested" if info.get("requested") else "",
-            self._latest_chip: f"↑ {info['latest']} available" if info.get("outdated") else "",
+            # Shown whenever a newer version exists; the graph's double border may be limited
+            # to the packages that were asked for.
+            self._latest_chip: f"↑ {info['latest']} available" if newer_available(info) else "",
             self._change_chip: f"preview: {info['change']}{was}" if info.get("change") else "",
         }
         rows = [

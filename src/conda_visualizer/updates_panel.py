@@ -16,21 +16,21 @@ from conda_visualizer.updates import (
     UpdateError,
     apply_plan,
     fetch_availability,
+    has_requested,
+    newer_available,
     outdated,
     plan_change,
     requested_specs,
     with_availability,
 )
 
-HINT_CHECK = (
-    "See which packages have newer versions on their channels. Preview a single package's "
-    "version in its details."
-)
+HINT_CHECK = "Press *Refresh* to look up the newest versions on the channels."
+HINT_CHECKING = "Looking up the newest versions on the channels…"
 HINT_SELECT = (
     "To see what a different version would change, click a package in the graph and open "
     "its *Versions* tab."
 )
-HINT_PACKAGE = "Press *Check latest* in the sidebar to list the versions on the channels."
+HINT_PACKAGE = "Press *Refresh* to list the versions on the channels."
 
 PLAN_KINDS = (
     ("upgrade", "upgraded"),
@@ -70,10 +70,12 @@ class UpdatesPanel(pn.viewable.Viewer):
     selected = param.String(default=None, allow_None=True, doc="Package selected in the graph.")
 
     scope = param.Selector(
-        default="requested",
-        objects={"Requested packages": "requested", "All packages": "all"},
-        label="Mark outdated",
-        doc="Which packages get the newer-version marker; dependencies follow from requested ones.",
+        default="all",
+        objects={"All packages": "all", "Packages you asked for": "requested"},
+        label="Mark newer versions on",
+        doc="""Which packages get the double border. Every package's newest version is looked
+        up either way; this only limits the marker, since dependencies follow from what was
+        asked for.""",
     )
 
     channels = param.List(default=None, allow_None=True, doc="Override the graph's channels.")
@@ -103,11 +105,17 @@ class UpdatesPanel(pn.viewable.Viewer):
             HINT_PACKAGE, margin=(0, 0), sizing_mode="stretch_width"
         )
         self._check = pmui.Button(
-            label="Check latest",
-            icon="update",
-            variant="outlined",
+            label="Refresh",
+            icon="refresh",
+            variant="text",
             size="small",
-            sizing_mode="stretch_width",
+        )
+        self._package_check = pmui.Button(
+            label="Refresh",
+            icon="refresh",
+            variant="text",
+            size="small",
+            margin=(0, 0),
         )
         self._scope = pmui.Select.from_param(self.param.scope, sizing_mode="stretch_width")
         self._package = pmui.AutocompleteInput.from_param(
@@ -130,15 +138,6 @@ class UpdatesPanel(pn.viewable.Viewer):
             disabled=True,
             margin=(5, 0),
         )
-        self._update_all = pmui.Button(
-            label="Preview all",
-            description="Preview updating every package to its newest version",
-            icon="upgrade",
-            variant="outlined",
-            size="small",
-            sizing_mode="stretch_width",
-            disabled=True,
-        )
         self._clear = pmui.Button(
             label="Clear preview",
             icon="close",
@@ -148,14 +147,14 @@ class UpdatesPanel(pn.viewable.Viewer):
             disabled=True,
         )
         self._check.on_click(self._on_check)
+        self._package_check.on_click(self._on_check)
         self._preview.on_click(self._on_preview)
-        self._update_all.on_click(self._on_update_all)
         self._clear.on_click(lambda event: self.clear())
 
         self.environment_controls = pmui.Column(
             self._summary,
             self._scope,
-            pmui.Row(self._check, self._update_all, sizing_mode="stretch_width"),
+            self._check,
             self._status,
             self._clear,
             sizing_mode="stretch_width",
@@ -166,6 +165,7 @@ class UpdatesPanel(pn.viewable.Viewer):
             self._version,
             self._preview,
             self._package_status,
+            self._package_check,
             sizing_mode="stretch_width",
         )
 
@@ -182,13 +182,19 @@ class UpdatesPanel(pn.viewable.Viewer):
             if graph
             else []
         )
+        asked = graph is not None and has_requested(graph)
         with param.parameterized.batch_call_watchers(self):
             self.param.package.objects = names
             self.param.update(availability=None, plan=None, package=None, current=graph)
+            # Without a record of what was asked for, "requested" would mean the leaves,
+            # which nobody chose; marking every package is what a reader expects then.
+            self.scope = self.scope if asked else "all"
+        self._scope.visible = asked
         self._set_versions()
         self.table.value = pd.DataFrame(columns=["name", "change", "from", "to"])
         self._status.visible = False
         self._summary.object = HINT_CHECK if graph is not None else ""
+        self._package_hint.object = HINT_PACKAGE
         self._sync_buttons()
 
     def _installed_version(self) -> str | None:
@@ -199,15 +205,16 @@ class UpdatesPanel(pn.viewable.Viewer):
         ready = self._base is not None and self.availability is not None
         different = self.version is not None and self.version != self._installed_version()
         self._preview.disabled = not (ready and self.package and different)
-        self._update_all.disabled = not ready
         self._clear.disabled = self.plan is None
         self._package_hint.visible = not ready
         self._preview.visible = self._version.visible = ready
 
     def _say(self, text: str, severity: str = "info", alert=None) -> None:
         # Messages about one package's preview appear in its details, next to the button.
+        # An empty Alert is falsy, so ``alert or self._status`` would always pick the sidebar.
+        target = self._status if alert is None else alert
         for widget in (self._status, self._package_status):
-            if widget is (alert or self._status):
+            if widget is target:
                 widget.param.update(object=text, severity=severity, visible=bool(text))
             elif text:
                 widget.visible = False
@@ -291,16 +298,13 @@ class UpdatesPanel(pn.viewable.Viewer):
 
     def preview(self, package: str | None = None, version: str | None = None) -> None:
         package, version = package or self.package, version or self.version
-        self._apply_plan(self._solve({package: version}, False), f"{package} {version}")
+        self._apply_plan(self._solve({package: version}), f"{package} {version}")
 
-    def preview_update_all(self) -> None:
-        self._apply_plan(self._solve({}, True), "everything")
-
-    def _solve(self, targets: dict[str, str], update_all: bool) -> Plan:
-        return plan_change(self._base, targets, update_all=update_all, channels=self.channels)
+    def _solve(self, targets: dict[str, str]) -> Plan:
+        return plan_change(self._base, targets, channels=self.channels)
 
     def _apply_plan(self, plan: Plan, label: str) -> None:
-        alert = self._status if label == "everything" else self._package_status
+        alert = self._package_status
         if not plan:
             self.plan = None
             self.table.value = pd.DataFrame(columns=["name", "change", "from", "to"])
@@ -316,19 +320,23 @@ class UpdatesPanel(pn.viewable.Viewer):
         text = (
             f"**Preview: {label}** changes {len(plan.changes)} packages: {describe_counts(plan)}."
         )
-        self._say(text if alert is self._package_status else "", "success", alert)
+        self._say(text, "success", alert)
         self._summary.object = text + "\n\nThe full list is in the *Changes* tab."
 
     def _availability_text(self) -> str:
         if self.availability is None:
             return ""
-        late = outdated(self._base)
-        hint = " (double border in the graph)" if late else ""
-        if self.scope == "requested":
-            total = len(requested_specs(self._base))
-            return f"**{len(late)} of {total} requested packages** have a newer version{hint}."
+        newer = sum(1 for _, d in self._base.graph.nodes(data=True) if newer_available(d))
         total = len(self.availability.versions)
-        return f"**{len(late)} of {total} packages** have a newer version{hint}."
+        text = f"**{newer} of {total} packages** have a newer version"
+        if self.scope == "requested":
+            marked = len(outdated(self._base))
+            asked = len(requested_specs(self._base))
+            return (
+                f"{text}. {marked} of the {asked} packages you asked for are among them and "
+                "have a double border in the graph."
+            )
+        return f"{text} (double border in the graph)." if newer else f"{text}."
 
     def _plan_text(self) -> str:
         return f"\n\nPreview active: {describe_counts(self.plan)}." if self.plan else ""
@@ -349,33 +357,40 @@ class UpdatesPanel(pn.viewable.Viewer):
         if self._base is None:
             return
         alert = self._package_status if button is self._preview else self._status
-        button.loading = True
+        # Both Refresh buttons start the same lookup; spin whichever was not pressed too.
+        buttons = [self._check, self._package_check] if button is self._check else [button]
+        for b in buttons:
+            b.loading = True
+        if button is self._check and self.availability is None:
+            self._summary.object = HINT_CHECKING
+            self._package_hint.object = HINT_CHECKING
         try:
             result = await asyncio.to_thread(work)
-        except UpdateError as exc:
-            self._say(str(exc), "error", alert)
-            return
         except Exception as exc:
-            self._say(f"{type(exc).__name__}: {exc}", "error", alert)
+            text = str(exc) if isinstance(exc, UpdateError) else f"{type(exc).__name__}: {exc}"
+            self._say(text, "error", alert)
+            if button is self._check and self.availability is None:
+                self._summary.object = HINT_CHECK
+                self._package_hint.object = (
+                    "Could not reach the channels; see *Versions* in the sidebar."
+                )
             return
         finally:
-            button.loading = False
+            for b in buttons:
+                b.loading = False
         apply(result)
 
     async def _on_check(self, event):
+        await self.check_latest_async()
+
+    async def check_latest_async(self) -> None:
+        """Look up the newest versions without blocking the session; used on load."""
         await self._run(self._check, self._fetch, self._apply_availability)
 
     async def _on_preview(self, event):
         package, version = self.package, self.version
         await self._run(
             self._preview,
-            lambda: self._solve({package: version}, False),
+            lambda: self._solve({package: version}),
             lambda plan: self._apply_plan(plan, f"{package} {version}"),
-        )
-
-    async def _on_update_all(self, event):
-        await self._run(
-            self._update_all,
-            lambda: self._solve({}, True),
-            lambda plan: self._apply_plan(plan, "everything"),
         )
