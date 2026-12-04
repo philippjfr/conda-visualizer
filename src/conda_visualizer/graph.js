@@ -20,7 +20,7 @@ const PALETTES = {
     panel: "rgba(255,255,255,0.96)", link: "#594AC8",
     up_bg: "#DEFFAA", up: "#068F35", down_bg: "#CCC6FF", down: "#443998",
     add_bg: "#9CF215", add: "#056B29", rebuild_bg: "#E4E6EB", rebuild: "#6A6D74", remove: "#898D96",
-    legend_bg: "#FFFFFF",
+    legend_bg: "#FFFFFF", native: "#056B29", native_bg: "#F3FFE0",
   },
   dark: {
     bg: "#1F1945", node: "#2E2667", text: "#FFFFFF", muted: "#B8BDC8", edge: "#594AC8", edge_line: "#594AC8",
@@ -29,7 +29,7 @@ const PALETTES = {
     panel: "rgba(46,38,103,0.96)", link: "#A296FE",
     up_bg: "#035420", up: "#5FE419", down_bg: "#443998", down: "#B1A6FF",
     add_bg: "#056B29", add: "#9CF215", rebuild_bg: "#4B4D52", rebuild: "#B8BDC8", remove: "#898D96",
-    legend_bg: "#2E2667",
+    legend_bg: "#2E2667", native: "#5FE419", native_bg: "#023E18",
   },
 };
 
@@ -61,6 +61,10 @@ const LANDMARK_HUBS = 3;
 
 // Second label line: what a what-if plan does to the version, else the newest one.
 function versionText(d, showLatest) {
+  if (d.kind === "native") {
+    const copies = d.vendored_by > 1 ? `${d.vendored_by} copies` : "vendored";
+    return d.version ? `${copies} · ${d.version}` : copies;
+  }
   if (d.change === "add") return `+ ${d.version}`;
   if (d.change === "remove") return `${d.version} removed`;
   if (d.change === "rebuild") return `${d.version} rebuilt`;
@@ -80,6 +84,7 @@ function toElements(elements, showVersions, showLatest) {
     .slice(0, LANDMARK_HUBS).map((n) => n.id));
   const nodes = raw.map((n) => {
     const label = n.label || n.id;
+    const duplicated = n.kind === "native" && n.vendored_by > 1;
     const version = showVersions ? versionText(n, showLatest) : "";
     return {
       group: "nodes",
@@ -90,7 +95,9 @@ function toElements(elements, showVersions, showLatest) {
         w: nodeWidth(label, version),
         h: version ? 36 : 24,
         leaf: n.in === 0 ? 1 : 0,
-        landmark: n.in === 0 || n.requested || hubs.has(n.id) ? 1 : 0,
+        // Bundled by several packages: the duplication the native node exists to show.
+        duplicated: duplicated ? 1 : 0,
+        landmark: n.in === 0 || n.requested || duplicated || hubs.has(n.id) ? 1 : 0,
       },
     };
   });
@@ -118,6 +125,8 @@ function stylesheet(p, view) {
       "min-zoomed-font-size": MIN_FONT,
     }},
     { selector: 'node[kind = "pypi"]', style: { "border-color": p.pypi } },
+    { selector: 'node[kind = "native"]', style: { shape: "cut-rectangle", "border-color": p.native, "background-color": p.native_bg } },
+    { selector: "node[duplicated = 1]", style: { "border-width": 3, "border-style": "double", "font-weight": 600 } },
     { selector: 'node[kind = "node"]', style: { "border-color": p.node_kind } },
     { selector: 'node[kind = "virtual"]', style: { "border-style": "dashed", "border-color": p.virtual, color: p.muted } },
     { selector: 'node[kind = "missing"]', style: { "border-style": "dashed", "border-color": p.missing, color: p.missing } },
@@ -141,6 +150,8 @@ function stylesheet(p, view) {
       "background-color": p.conda, "background-opacity": 0.45, "border-color": p.conda,
     }},
     { selector: 'node.overview[kind = "pypi"][!change]', style: { "background-color": p.pypi, "border-color": p.pypi } },
+    { selector: 'node.overview[kind = "native"][!change]', style: { shape: "diamond", "background-color": p.native, "border-color": p.native, "background-opacity": 0.7 } },
+    { selector: "node.overview[duplicated = 1]", style: { width: px(16), height: px(16), "border-width": px(3), "border-style": "double" } },
     { selector: "node.overview[leaf = 1][!change]", style: {
       "background-color": p.bg, "background-opacity": 1, "border-width": px(3),
     }},
@@ -153,6 +164,7 @@ function stylesheet(p, view) {
       width: 1, "line-color": p.edge_line, "target-arrow-color": p.edge_line, "target-arrow-shape": "triangle",
       "arrow-scale": 0.7, "curve-style": "straight", opacity: 0.8,
     }},
+    { selector: 'edge[spec = "vendored"]', style: { "line-style": "dashed", "line-color": p.native, "target-arrow-color": p.native } },
     { selector: "edge.overview", style: {
       width: px(1), "line-color": p.conda, opacity: 0.3,
       "target-arrow-shape": "none", "curve-style": "haystack",
@@ -609,6 +621,10 @@ export function render({ model, el }) {
       ["rebuild", "Rebuilt", swatch(p.rebuild_bg, p.rebuild)],
     ];
     for (const [key, label, icon] of kinds) if (seen.has(key)) items.push(`${icon}${label}`);
+    if (cy.nodes('[kind = "native"]').length) {
+      items.push(`${swatch(p.native_bg, p.native)}Vendored library`);
+      if (cy.nodes("[duplicated = 1]").length) items.push(`${swatch(p.native_bg, p.native, "double")}Bundled more than once`);
+    }
     if (model.show_latest && cy.nodes("[?outdated]").length) {
       items.push(`${swatch("transparent", p.conda, "double")}Newer version available (↑)`);
     }
@@ -634,7 +650,7 @@ export function render({ model, el }) {
   cy.on("mouseover", "node", (evt) => {
     const d = evt.target.data();
     const rows = [
-      ["version", d.version], ["latest", d.latest], ["was", d.old_version], ["change", d.change],
+      ["version", d.version], ["copies", d.kind === "native" ? `${d.vendored_by} package(s), ${d.builds} distinct file(s)` : undefined], ["latest", d.latest], ["was", d.old_version], ["change", d.change],
       ["build", d.build], ["channel", d.channel], ["kind", d.kind],
       ["depends", d.out], ["needed by", d.in],
     ].filter(([, v]) => v !== undefined && v !== "");
