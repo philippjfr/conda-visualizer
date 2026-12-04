@@ -18,6 +18,7 @@ from .updates import (
     fetch_availability,
     outdated,
     plan_change,
+    stale,
     with_availability,
 )
 
@@ -71,7 +72,13 @@ def cmd_convert(args) -> None:
     output = Path(args.output) if args.output else None
     fmt = args.format or (output.suffix.lstrip(".") if output else "dot")
     if fmt == "html":
-        export_html(graph, output or "graph.html", title=args.title, inline=args.inline)
+        export_html(
+            graph,
+            output or "graph.html",
+            title=args.title,
+            inline=args.inline,
+            stale_months=args.stale_months,
+        )
         return
     text = {"dot": graph.to_dot, "gv": graph.to_dot, "json": graph.to_json}[fmt]()
     if output:
@@ -109,6 +116,20 @@ def cmd_outdated(args) -> None:
     width = max((len(r["name"]) for r in rows), default=0)
     for row in rows:
         print(f"{row['name']:<{width}}  {row['version']}  ->  {row['latest']}")
+
+
+def cmd_stale(args) -> None:
+    graph = _load(args)
+    graph = with_availability(graph, fetch_availability(graph))
+    names = stale(graph, args.months)
+    rows = [{"name": n, "released": graph.graph.nodes[n]["released"]} for n in names]
+    rows.sort(key=lambda row: row["released"])
+    if args.json:
+        print(json.dumps(rows))
+        return
+    width = max((len(r["name"]) for r in rows), default=0)
+    for row in rows:
+        print(f"{row['name']:<{width}}  {row['released']}")
 
 
 def cmd_plan(args) -> None:
@@ -188,6 +209,12 @@ def parser() -> argparse.ArgumentParser:
         help="preview switching a package to this version and mark what changes (repeatable)",
     )
     convert.add_argument("--update-all", action="store_true", help="preview updating every package")
+    convert.add_argument(
+        "--stale-months",
+        type=int,
+        default=24,
+        help="in HTML output, mark packages with no release in this many months (needs --latest)",
+    )
     convert.add_argument("--title", help="HTML page title")
     convert.add_argument(
         "--inline", action="store_true", help="embed Bokeh/Panel JS in the HTML file"
@@ -199,6 +226,13 @@ def parser() -> argparse.ArgumentParser:
     )
     outdated_cmd.add_argument("--json", action="store_true")
     outdated_cmd.set_defaults(func=cmd_outdated)
+
+    stale_cmd = sub.add_parser(
+        "stale", parents=[query], help="packages whose newest release is older than a threshold"
+    )
+    stale_cmd.add_argument("--months", type=int, default=24)
+    stale_cmd.add_argument("--json", action="store_true")
+    stale_cmd.set_defaults(func=cmd_stale)
 
     plan = sub.add_parser(
         "plan", parents=[query], help="packages that change when some are set to other versions"

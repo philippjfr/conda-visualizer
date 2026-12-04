@@ -48,6 +48,9 @@ except ImportError:  # optional: only needed to solve environment.yml
 
 ARCHIVE_SUFFIXES = (".conda", ".tar.bz2", ".whl", ".tar.gz", ".zip")
 
+#: String node attributes read back from DOT files written by ``to_dot``.
+DOT_FIELDS = ("version", "build", "channel", "subdir", "license", "latest", "released")
+
 
 class SourceError(ValueError):
     """Raised when an input cannot be identified or parsed."""
@@ -607,7 +610,7 @@ class DotSource(Source):
                     name,
                     kind=kind,
                     requested=requested,
-                    **{k: a[k] for k in ("version", "build", "channel") if k in a},
+                    **{k: a[k] for k in DOT_FIELDS if k in a},
                 )
             for edge in graph.get_edges():
                 src, dst = unquote_id(edge.get_source()), unquote_id(edge.get_destination())

@@ -10,7 +10,14 @@ current graph so the differences can be drawn.
 from __future__ import annotations
 
 import functools
+import json
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import date, datetime
+
+from packaging.version import InvalidVersion, Version
 
 from .graph import DependencyGraph, spec_name
 from .sources import SourceError, _virtual_packages, current_platform, rattler, run_sync
@@ -104,6 +111,8 @@ class Availability:
     versions: dict[str, list[str]] = field(default_factory=dict)
     channels: list[str] = field(default_factory=list)
     platform: str = ""
+    #: ISO date of each package's newest release, conda and pip alike.
+    released: dict[str, str] = field(default_factory=dict)
 
     def latest(self, name: str) -> str | None:
         found = self.versions.get(name)
@@ -123,13 +132,19 @@ def fetch_availability(
     channels: list[str] | None = None,
     platform: str | None = None,
 ) -> Availability:
-    """Look up every available version of the graph's conda packages."""
+    """Look up every available version of the graph's packages and when the newest came out."""
     _require_rattler()
     channels = channels or graph_channels(graph)
     platform = platform or graph_platform(graph)
+    pypi = fetch_pypi(sorted(_pypi_nodes(graph)))
     names = sorted(_conda_nodes(graph))
     if not names:
-        return Availability(channels=channels, platform=platform)
+        return Availability(
+            versions={n: [i["version"]] for n, i in pypi.items()},
+            released={n: i["released"] for n, i in pypi.items() if i["released"]},
+            channels=channels,
+            platform=platform,
+        )
 
     async def query():
         # Not recursive: only the named packages, not everything they depend on.
@@ -145,18 +160,65 @@ def fetch_availability(
     # so offer (and compare against) the versions of the channel it was installed from.
     home = {name: _channel_base(data) for name, data in _conda_nodes(graph).items()}
     found: dict[str, dict[str, dict[str, object]]] = {}
+    # Newest build date per (name, channel, version): builds of one version span years.
+    stamps: dict[tuple[str, str, str], datetime] = {}
     for records in result:
         for rec in records:
             if not _is_prerelease(rec.version):
                 name, channel = rec.name.normalized, str(rec.channel or "").rstrip("/")
-                found.setdefault(name, {}).setdefault(channel, {})[str(rec.version)] = rec.version
-    versions = {}
+                version = str(rec.version)
+                found.setdefault(name, {}).setdefault(channel, {})[version] = rec.version
+                key = (name, channel, version)
+                if rec.timestamp and (key not in stamps or rec.timestamp > stamps[key]):
+                    stamps[key] = rec.timestamp
+    versions, released = {}, {}
     for name, by_channel in found.items():
-        seen = by_channel.get(home.get(name, ""))
+        channel = home.get(name, "")
+        seen = by_channel.get(channel)
         if seen is None:
             seen = {v: ver for chan in by_channel.values() for v, ver in chan.items()}
-        versions[name] = [v for v, _ in sorted(seen.items(), key=lambda kv: kv[1], reverse=True)]
-    return Availability(versions=versions, channels=channels, platform=platform)
+        ordered = [v for v, _ in sorted(seen.items(), key=lambda kv: kv[1], reverse=True)]
+        versions[name] = ordered
+        stamp = stamps.get((name, channel, ordered[0])) or max(
+            (s for (n, _, v), s in stamps.items() if n == name and v == ordered[0]), default=None
+        )
+        if stamp:
+            released[name] = stamp.date().isoformat()
+    for name, info in pypi.items():
+        versions[name] = [info["version"]]
+        if info["released"]:
+            released[name] = info["released"]
+    return Availability(versions=versions, channels=channels, platform=platform, released=released)
+
+
+PYPI_JSON = "https://pypi.org/pypi/{name}/json"
+
+
+def _pypi_nodes(graph: DependencyGraph) -> dict[str, dict]:
+    return {n: d for n, d in graph.graph.nodes(data=True) if d.get("kind") == "pypi"}
+
+
+def _pypi_latest(name: str, timeout: float = 15) -> dict | None:
+    """Newest release of ``name`` on PyPI and the date its first file was uploaded."""
+    url = PYPI_JSON.format(name=urllib.parse.quote(name))
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            data = json.load(response)
+    except (OSError, ValueError):
+        return None
+    version = data.get("info", {}).get("version")
+    uploads = [f.get("upload_time_iso_8601") or f.get("upload_time") for f in data.get("urls", [])]
+    uploads = [u for u in uploads if u]
+    return {"version": version, "released": min(uploads)[:10] if uploads else None}
+
+
+def fetch_pypi(names: list[str]) -> dict[str, dict]:
+    """``name -> {"version", "released"}`` from the PyPI JSON API, skipping unreachable names."""
+    if not names:
+        return {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        found = dict(zip(names, pool.map(_pypi_latest, names), strict=True))
+    return {n: info for n, info in found.items() if info and info.get("version")}
 
 
 def with_availability(
@@ -169,24 +231,38 @@ def with_availability(
     """
     out = graph.copy()
     wanted = set(requested_specs(out)) if requested_only else None
-    for name, data in _conda_nodes(out).items():
-        for key in ("latest", "outdated"):
+    nodes = {**_conda_nodes(out), **_pypi_nodes(out)}
+    for name, data in nodes.items():
+        for key in ("latest", "outdated", "released"):
             data.pop(key, None)
+        if name in availability.released:
+            data["released"] = availability.released[name]
         latest = availability.latest(name)
         if not latest:
             continue
         data["latest"] = latest
-        current, newest = _version(data["version"]), _version(latest)
-        newer = bool(current is not None and newest is not None and current < newest)
-        data["outdated"] = newer and (wanted is None or name in wanted)
+        # requested_specs only covers conda packages; a pip package counts when it was asked for.
+        asked = data.get("requested") if data["kind"] == "pypi" else name in (wanted or ())
+        data["outdated"] = newer_available(data) and (wanted is None or bool(asked))
     return out
+
+
+def _pep440_newer(current: str | None, latest: str) -> bool:
+    try:
+        return current is not None and Version(current) < Version(latest)
+    except InvalidVersion:
+        return False
 
 
 def newer_available(data: dict) -> bool:
     """Whether a node's newest version is newer than the installed one, marked or not."""
-    if rattler is None or not data.get("latest"):
+    if not data.get("latest"):
         return False
-    current, newest = _version(data.get("version") or ""), _version(data.get("latest") or "")
+    if data.get("kind") == "pypi":
+        return _pep440_newer(data.get("version"), data["latest"])
+    if rattler is None:
+        return False
+    current, newest = _version(data.get("version") or ""), _version(data["latest"])
     return bool(current is not None and newest is not None and current < newest)
 
 
@@ -197,11 +273,32 @@ def has_requested(graph: DependencyGraph) -> bool:
 
 def outdated(graph: DependencyGraph) -> list[dict]:
     """Rows ``name, version, latest`` for packages with a newer version, from annotated graphs."""
+    nodes = {**_conda_nodes(graph), **_pypi_nodes(graph)}
     return [
-        {"name": name, "version": data["version"], "latest": data["latest"]}
-        for name, data in sorted(_conda_nodes(graph).items())
+        {"name": name, "version": data.get("version", ""), "latest": data["latest"]}
+        for name, data in sorted(nodes.items())
         if data.get("outdated")
     ]
+
+
+def stale(graph: DependencyGraph, months: int, today: date | None = None) -> list[str]:
+    """Packages whose newest release is more than ``months`` old."""
+    return sorted(
+        n for n, d in graph.graph.nodes(data=True) if is_stale(d.get("released"), months, today)
+    )
+
+
+def is_stale(released: str | None, months: int, today: date | None = None) -> bool:
+    if not released or months <= 0:
+        return False
+    today = today or date.today()
+    try:
+        when = date.fromisoformat(released[:10])
+    except ValueError:
+        return False
+    return (today.year - when.year) * 12 + today.month - when.month - (
+        today.day < when.day
+    ) >= months
 
 
 # Plans ----------------------------------------------------------------------

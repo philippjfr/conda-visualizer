@@ -12,8 +12,8 @@ import panel_material_ui as pmui
 
 from .graph import DependencyGraph
 from .package_list import GREEN_BARS, PackageList
-from .theme import GREEN, LILAC
-from .updates import newer_available
+from .theme import ERROR, GREEN, LILAC
+from .updates import is_stale, newer_available, stale
 
 #: Shared look for the HTML panes; colors come from the surrounding text so dark mode works.
 CSS = f"""
@@ -39,6 +39,8 @@ CSS = f"""
 }}
 .head i.depends {{ border-color: {GREEN[700]}; }}
 .head i.whoneeds {{ border-color: {LILAC[500]}; }}
+.head i.stale {{ border-color: {ERROR}; }}
+.stale {{ color: {ERROR}; font-weight: 600; }}
 .head .count {{ font-weight: 400; opacity: 0.65; margin-left: 6px; }}
 .hint {{
   display: flex; gap: 10px; padding: 10px 12px; border-radius: 8px;
@@ -88,6 +90,14 @@ def constraint(name: str, spec: str) -> str:
     return stripped or ("any" if spec else "")
 
 
+def released_text(info: dict, stale: bool) -> str:
+    if not info.get("released"):
+        return ""
+    newest = f" ({html.escape(str(info['latest']))})" if info.get("latest") else ""
+    text = f"{html.escape(info['released'])}{newest}"
+    return f'<span class="stale">{text}</span>' if stale else text
+
+
 KIND_TEXT = {"native": "vendored shared library", "pypi": "PyPI package", "conda": "conda package"}
 
 
@@ -128,12 +138,14 @@ class DetailsPanel(pn.viewable.Viewer):
         )
         self._latest_chip = pmui.Chip(color="secondary", variant="outlined", **chip)
         self._change_chip = pmui.Chip(color="warning", **chip)
+        self._stale_chip = pmui.Chip(color="error", **chip)
         self._chips = pmui.Row(
             self._version_chip,
             self._channel_chip,
             self._requested_chip,
             self._latest_chip,
             self._change_chip,
+            self._stale_chip,
             margin=(0, 0, 4, -4),
         )
         self.meta = _html()
@@ -196,7 +208,13 @@ class DetailsPanel(pn.viewable.Viewer):
             heading("Vendored more than once", "copies"), margin=(12, 0, 0, 0), visible=False
         )
         self.dupes = PackageList(visible=False, **GREEN_BARS)
-        self._lists = (self.depends, self.whoneeds, self.copies, self.leaves, self.hubs, self.dupes)
+        self._stale_head = _html(
+            heading("Stale", "last release", swatch="stale"), margin=(12, 0, 0, 0), visible=False
+        )
+        self.stale = PackageList(visible=False, bar_color=ERROR, bar_color_dark=ERROR)
+        self._lists = (
+            self.depends, self.whoneeds, self.copies, self.leaves, self.hubs, self.dupes, self.stale
+        )  # fmt: skip
         self._environment = pmui.Column(
             pmui.Typography("Environment", variant="overline", margin=0),
             self._env_title,
@@ -208,6 +226,8 @@ class DetailsPanel(pn.viewable.Viewer):
             self.hubs,
             self._dupes_head,
             self.dupes,
+            self._stale_head,
+            self.stale,
             _html(HINT, margin=(16, 0, 0, 0)),
             sizing_mode="stretch_width",
         )
@@ -253,8 +273,10 @@ class DetailsPanel(pn.viewable.Viewer):
         focused: bool,
         isolated: bool,
         highlight: str = "both",
+        stale_months: int = 0,
     ) -> None:
         self._name, self._focused = info["name"], focused
+        stale = is_stale(info.get("released"), stale_months)
         was = f" from {info['old_version']}" if info.get("old_version") else ""
         chips = {
             self._version_chip: info.get("version") or "",
@@ -264,6 +286,7 @@ class DetailsPanel(pn.viewable.Viewer):
             # to the packages that were asked for.
             self._latest_chip: f"↑ {info['latest']} available" if newer_available(info) else "",
             self._change_chip: f"preview: {info['change']}{was}" if info.get("change") else "",
+            self._stale_chip: f"no release in {stale_months}+ months" if stale else "",
         }
         rows = [
             (
@@ -277,6 +300,7 @@ class DetailsPanel(pn.viewable.Viewer):
                 else "",
             ),
             ("Copies", copies_text(info)),
+            ("Released", released_text(info, stale)),
             ("License", html.escape(str(info.get("license") or ""))),
             ("Size", f"{info['size'] / 1e6:.2f} MB" if info.get("size") else ""),
         ]
@@ -333,7 +357,7 @@ class DetailsPanel(pn.viewable.Viewer):
 
     # Environment ------------------------------------------------------------
 
-    def show_environment(self, full: DependencyGraph | None) -> None:
+    def show_environment(self, full: DependencyGraph | None, stale_months: int = 0) -> None:
         self._name = None
         with pn.io.hold():
             self._package.visible = False
@@ -361,6 +385,16 @@ class DetailsPanel(pn.viewable.Viewer):
             }
             self.dupes.items = PackageList.ranked(dupes, limit=8)
             self._dupes_head.visible = self.dupes.visible = bool(dupes)
+            if any("released" in d for _, d in graph.nodes(data=True)):
+                old = stale(full, stale_months)
+                tiles = (*tiles[:3], (len(old), f"stale ({stale_months}+ months)"))
+                self._stale_head.visible = self.stale.visible = bool(old)
+                self.stale.items = sorted(
+                    ({"name": n, "value": graph.nodes[n]["released"]} for n in old),
+                    key=lambda row: row["value"],
+                )[:8]
+            else:
+                self._stale_head.visible = self.stale.visible = False
             self._env_title.object = name
             self._env_meta.object = f'<div class="meta">{html.escape(meta)}</div>'
             self._tiles.object = (

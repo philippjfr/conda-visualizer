@@ -67,6 +67,12 @@ class CytoscapeGraph(JSComponent):
 
     search = param.String(default="", doc="Highlight packages whose name contains this text.")
 
+    stale_months = param.Integer(
+        default=24,
+        bounds=(0, None),
+        doc="Mark packages whose newest release is at least this many months old; 0 disables.",
+    )
+
     isolated = param.Boolean(
         default=False, doc="Show only the selected package and the packages highlighted with it."
     )
