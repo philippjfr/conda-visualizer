@@ -182,6 +182,19 @@ def with_availability(
     return out
 
 
+def newer_available(data: dict) -> bool:
+    """Whether a node's newest version is newer than the installed one, marked or not."""
+    if rattler is None or not data.get("latest"):
+        return False
+    current, newest = _version(data.get("version") or ""), _version(data.get("latest") or "")
+    return bool(current is not None and newest is not None and current < newest)
+
+
+def has_requested(graph: DependencyGraph) -> bool:
+    """Whether the source recorded which packages were asked for (history, spec file)."""
+    return any(d.get("requested") for _, d in _conda_nodes(graph).items())
+
+
 def outdated(graph: DependencyGraph) -> list[dict]:
     """Rows ``name, version, latest`` for packages with a newer version, from annotated graphs."""
     return [

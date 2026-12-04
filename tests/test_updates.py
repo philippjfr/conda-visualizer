@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 import pytest
@@ -14,6 +15,8 @@ from conda_visualizer.updates import (
     fetch_availability,
     graph_channels,
     graph_platform,
+    has_requested,
+    newer_available,
     outdated,
     plan_change,
     relax_spec,
@@ -200,15 +203,18 @@ def test_panel_flow(channel, old):
         ("2.0 (latest)", "2.0"),
         ("1.5 (installed)", "1.5"),
     ]
-    # Only requested packages are marked by default; dependencies follow from them.
-    assert "1 of 1 requested packages" in panel._summary.object
-    assert panel.current.node("app")["outdated"] is True
-    assert panel.current.node("base")["outdated"] is False
-    assert panel.current.node("base")["latest"] == "1.0"
-    panel.scope = "all"
+    # app was asked for, so the marker can be limited to it, but every package is marked
+    # by default and the count always covers all of them.
+    assert panel._scope.visible
+    assert panel.scope == "all"
     assert "3 of 4 packages" in panel._summary.object
     assert panel.current.node("base")["outdated"] is True
     panel.scope = "requested"
+    assert "3 of 4 packages" in panel._summary.object
+    assert "1 of the 1 packages you asked for" in panel._summary.object
+    assert panel.current.node("app")["outdated"] is True
+    assert panel.current.node("base")["outdated"] is False
+    assert newer_available(panel.current.node("base"))
 
     panel.preview()
     assert panel.plan is not None
@@ -226,7 +232,50 @@ def test_panel_flow(channel, old):
     panel.version = "0.2"
     panel.preview()
     assert panel.plan is None
-    assert "changes nothing" in panel._status.object
+    assert "changes nothing" in panel._package_status.object
+
+
+def test_panel_marks_everything_without_a_record_of_requested_packages(channel):
+    # A DOT export or lockfile records no requests; "requested" would mean the leaves.
+    graph = installed(channel, {"app": "1.0", "lib": "1.5", "base": "0.2", "shim": "1.0"}, ())
+    assert not has_requested(graph)
+    panel = UpdatesPanel(channels=[channel], scope="requested")
+    panel.reset(graph)
+    assert panel.scope == "all" and not panel._scope.visible
+    panel.check_latest()
+    assert panel.current.node("base")["outdated"] is True
+    assert "3 of 4 packages" in panel._summary.object
+
+
+def test_panel_has_no_preview_all():
+    panel = UpdatesPanel()
+    assert not hasattr(panel, "_update_all")
+    assert not hasattr(panel, "preview_update_all")
+
+
+def test_background_check_spins_both_refresh_buttons(channel, old):
+    panel = UpdatesPanel(channels=[channel])
+    panel.reset(old)
+    seen = []
+    fetch = panel._fetch
+
+    def watch():
+        seen.append((panel._check.loading, panel._package_check.loading, panel._summary.object))
+        return fetch()
+
+    panel._fetch = watch
+    asyncio.run(panel.check_latest_async())
+    assert seen == [(True, True, "Looking up the newest versions on the channels…")]
+    assert not panel._check.loading and not panel._package_check.loading
+    assert panel.availability is not None
+
+
+def test_background_check_reports_failures_without_raising(old):
+    panel = UpdatesPanel(channels=["file:///does/not/exist"])
+    panel.reset(old)
+    asyncio.run(panel.check_latest_async())
+    assert panel._status.visible and "Could not read the channels" in panel._status.object
+    assert "Could not reach the channels" in panel._package_hint.object
 
 
 def test_panel_reports_unreachable_channels(old):
