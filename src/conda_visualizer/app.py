@@ -66,7 +66,7 @@ EXPORTS = {
 MIME_TYPES = {"html": "text/html", "dot": "text/vnd.graphviz", "json": "application/json"}
 
 LAYOUT_NAMES = {
-    "Auto": "auto",
+    "ELK (organic when large)": "auto",
     "Hierarchy": "dagre",
     "Layered (ELK)": "elk",
     "Organic": "fcose",
@@ -79,8 +79,8 @@ LAYOUT_NAMES = {
 
 ISOLATE_TIP = "Show only the selected package and its relatives"
 
-#: Direction applies only to the hierarchical layouts.
-RANKED = ("dagre", "elk")
+#: Direction applies to the hierarchical layouts, and to auto, which is ELK unless large.
+RANKED = ("auto", "dagre", "elk")
 
 SOURCE_CSS = """
 .src { display: flex; flex-direction: column; min-width: 0; }

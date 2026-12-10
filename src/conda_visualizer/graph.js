@@ -34,12 +34,17 @@ const PALETTES = {
 };
 
 const LAYOUTS = ["auto", "dagre", "elk", "fcose", "breadthfirst", "cose", "concentric", "circle", "grid"];
-const RANKED = new Set(["dagre", "elk"]);
+// Auto is ELK unless the graph is large, so the direction applies to it too.
+const RANKED = new Set(["auto", "dagre", "elk"]);
 const HIGHLIGHTS = {
   both: "Up & downstream", depends: "Dependencies", whoneeds: "Dependents",
   neighbors: "Neighbors",
 };
 const DIRECTIONS = { TB: "DOWN", LR: "RIGHT", BT: "UP", RL: "LEFT" };
+// Edges point from a package to what it depends on, so laid out as given a top-down graph
+// would put the installed packages on top. ``rank_dir`` names where dependents go (leaves at
+// the bottom for TB, on the right for LR), so the layouts rank in the opposite direction.
+const MIRROR = { TB: "BT", BT: "TB", LR: "RL", RL: "LR" };
 
 const FAMILY = 'Inter, Arial, sans-serif';
 const FONT_SIZE = 12;
@@ -54,10 +59,16 @@ const OVERVIEW_ZOOM = MIN_FONT / FONT_SIZE;
 const FIT_PADDING = 40;
 // Fitting a handful of nodes would otherwise zoom them to several times their size.
 const MAX_FIT_ZOOM = 1.25;
-// Below this fitted zoom a hierarchical layout is too spread out to read, so auto uses fcose.
-const AUTO_MIN_ZOOM = 0.35;
+// Above either size a hierarchy is tens of thousands of pixels wide (1068 packages and 2917
+// edges fit at zoom 0.008), so auto lays the graph out organically instead.
+const AUTO_MAX_NODES = 300;
+const AUTO_MAX_EDGES = 800;
 // Leaves, requested packages and this many of the most-needed packages keep a label in the overview.
 const LANDMARK_HUBS = 3;
+// ELK's NETWORK_SIMPLEX placement keeps edges short but grows steeply with the edge count:
+// about 0.2 s at 200 edges and 5 s at 600, all on the main thread. Larger graphs use ELK's
+// default (Brandes-Köpf), which stays under 0.2 s there at the cost of a wider layout.
+const ELK_SIMPLEX_MAX_EDGES = 200;
 
 // Second label line: what a what-if plan does to the version, else the newest one.
 function versionText(d, showLatest) {
@@ -214,17 +225,21 @@ function stylesheet(p, view) {
   ];
 }
 
+function elkPlacement(eles) {
+  return eles.edges().length <= ELK_SIMPLEX_MAX_EDGES ? "NETWORK_SIMPLEX" : "BRANDES_KOEPF";
+}
+
 // Fitting is done afterwards by ``fitView`` so the zoom can be capped.
 function layoutOptions(name, rankDir, eles) {
   const common = { animate: false, fit: false, padding: FIT_PADDING };
   switch (name) {
     case "dagre":
-      return { ...common, name: "dagre", rankDir, nodeSep: 14, rankSep: 70, edgeSep: 6 };
+      return { ...common, name: "dagre", rankDir: MIRROR[rankDir], nodeSep: 14, rankSep: 70, edgeSep: 6 };
     case "elk":
       return { ...common, name: "elk", elk: {
-        algorithm: "layered", "elk.direction": DIRECTIONS[rankDir],
+        algorithm: "layered", "elk.direction": DIRECTIONS[MIRROR[rankDir]],
         "elk.layered.spacing.nodeNodeBetweenLayers": 60, "elk.spacing.nodeNode": 14,
-        "elk.layered.nodePlacement.strategy": "NETWORK_SIMPLEX",
+        "elk.layered.nodePlacement.strategy": elkPlacement(eles),
       }};
     case "fcose":
       return { ...common, name: "fcose", quality: eles.nodes().length > 800 ? "draft" : "default",
@@ -241,30 +256,11 @@ function layoutOptions(name, rankDir, eles) {
   }
 }
 
-// Zoom at which ``eles`` would fit a ``width`` x ``height`` canvas.
-function fitZoom(eles, width, height) {
-  const bb = eles.boundingBox();
-  return Math.min((width - 2 * FIT_PADDING) / (bb.w || 1), (height - 2 * FIT_PADDING) / (bb.h || 1));
-}
-
-// Dagre in the orientation that fits the canvas at the higher zoom. When that is too far
-// out for labels, fcose is tried too and the larger fit wins; below AUTO_MIN_ZOOM, as for
-// most whole environments, fcose is used outright. ``positioned`` means the chosen layout
-// was the last one run, so its positions are already in place.
-function autoOptions(eles, width, height) {
-  let best = null;
-  let last = null;
-  const attempt = (opts) => {
-    eles.layout(opts).run();
-    last = opts;
-    const zoom = fitZoom(eles, width, height);
-    if (!best || zoom > best.zoom) best = { opts, zoom };
-  };
-  attempt(layoutOptions("dagre", "TB", eles));
-  attempt(layoutOptions("dagre", "LR", eles));
-  if (best.zoom < AUTO_MIN_ZOOM) return { opts: layoutOptions("fcose", null, eles), positioned: false };
-  if (best.zoom < OVERVIEW_ZOOM) attempt(layoutOptions("fcose", null, eles));
-  return { opts: best.opts, positioned: best.opts === last };
+// ELK in the chosen direction, or fcose for graphs too large to read as a hierarchy.
+// Decided from the size alone: trial runs cost seconds on large environments.
+function autoOptions(eles, rankDir) {
+  const large = eles.nodes().length > AUTO_MAX_NODES || eles.edges().length > AUTO_MAX_EDGES;
+  return large ? layoutOptions("fcose", null, eles) : layoutOptions("elk", rankDir, eles);
 }
 
 function download(href, filename) {
@@ -350,12 +346,12 @@ export function render({ model, el }) {
   // True once the viewport is user-controlled or pinned to a selection; stops auto-fitting.
   let touched = false;
   let replacing = false;
+  // Set while a saved view is being put back, so that does not save over itself.
+  let restoring = false;
   let matches = [];
   let matchIndex = -1;
   let overview = false;
   let zoomPending = false;
-  // Canvas size the last auto layout was chosen for.
-  let layoutSize = null;
 
   function applyTheme() {
     const p = palette();
@@ -378,7 +374,6 @@ export function render({ model, el }) {
     layoutSel.value = model.layout;
     rankSel.value = model.rank_dir;
     rankSel.disabled = !RANKED.has(model.layout);
-    rankSel.title = model.layout === "auto" ? "Direction (chosen automatically)" : "Direction";
   }
 
   function setOverview(on) {
@@ -418,35 +413,69 @@ export function render({ model, el }) {
     updateZoomStyle();
   }
 
-  function runLayout(fit = true) {
+  // Positions, zoom and pan of what is drawn, so a remount of the same elements (a tab
+  // switch) can put everything back instead of laying out and fitting afresh.
+  function saveView() {
+    if (restoring || !cy.nodes().length) return;
+    const positions = {};
+    cy.nodes().forEach((n) => {
+      const pos = n.position();
+      positions[n.id()] = [Math.round(pos.x * 10) / 10, Math.round(pos.y * 10) / 10];
+    });
+    const pan = cy.pan();
+    model.view_state = {
+      positions, zoom: cy.zoom(), pan: [pan.x, pan.y], touched, layout: el.dataset.layout,
+    };
+  }
+
+  // True when the saved view covers exactly the nodes now drawn and was put back.
+  function restoreView() {
+    const state = model.view_state;
+    if (!state || !state.positions) return false;
+    const ids = cy.nodes().map((n) => n.id());
+    if (ids.length !== Object.keys(state.positions).length || ids.some((id) => !state.positions[id])) {
+      return false;
+    }
+    restoring = true;
+    cy.batch(() => {
+      cy.nodes().forEach((n) => {
+        const [x, y] = state.positions[n.id()];
+        n.position({ x, y });
+      });
+    });
+    cy.viewport({ zoom: state.zoom, pan: { x: state.pan[0], y: state.pan[1] } });
+    touched = Boolean(state.touched);
+    if (state.layout) el.dataset.layout = state.layout;
+    restoring = false;
+    updateZoomStyle();
+    return true;
+  }
+
+  // ``center`` is a node to keep in the middle instead of fitting, applied once the
+  // positions land: ELK finishes asynchronously, after ``run()`` returns.
+  function runLayout(fit = true, center = null) {
     const eles = visible();
     if (!eles.nodes().length) return;
     const t0 = performance.now();
     // Layouts read node sizes from the style, which must be the labelled one.
     setOverview(false);
-    let opts;
-    let positioned = false;
-    if (model.layout === "auto") {
-      const width = container.clientWidth || 800;
-      const height = container.clientHeight || 600;
-      layoutSize = [width, height];
-      ({ opts, positioned } = autoOptions(eles, width, height));
-    } else {
-      opts = layoutOptions(model.layout, model.rank_dir, eles);
-    }
-    el.dataset.layout = opts.name === "dagre" ? `dagre-${opts.rankDir}` : opts.name;
+    const opts = model.layout === "auto"
+      ? autoOptions(eles, model.rank_dir)
+      : layoutOptions(model.layout, model.rank_dir, eles);
+    el.dataset.layout =
+      opts.name === "dagre" ? `dagre-${MIRROR[opts.rankDir]}`
+      : opts.name === "elk" ? `elk-${opts.elk["elk.layered.nodePlacement.strategy"]}`
+      : opts.name;
     const done = () => {
-      if (fit) fitView(eles);
-      else updateZoomStyle();
+      if (center) cy.center(center);
+      else if (fit) fitView(eles);
+      updateZoomStyle();
+      saveView();
+      el.dataset.layoutMs = Math.round(performance.now() - t0);
     };
-    if (positioned) {
-      done();
-    } else {
-      const layout = eles.layout(opts);
-      layout.one("layoutstop", done);
-      layout.run();
-    }
-    el.dataset.layoutMs = Math.round(performance.now() - t0);
+    const layout = eles.layout(opts);
+    layout.one("layoutstop", done);
+    layout.run();
   }
 
   function relatives(node) {
@@ -571,7 +600,18 @@ export function render({ model, el }) {
 
   // With ``keepView`` and a similar set of nodes the zoom stays and the selected package
   // is re-centered, so refreshing the data does not make the package under study jump away.
-  function setElements(keepView = false) {
+  function sameShape(elements) {
+    if (elements.length !== cy.elements().length) return false;
+    return elements.every((ele) => {
+      const current = cy.getElementById(ele.data.id);
+      if (current.empty()) return false;
+      // Width and height feed the layout; a new version line changes them.
+      return ele.group === "edges" || (current.data("w") === ele.data.w && current.data("h") === ele.data.h);
+    });
+  }
+
+  // ``restore`` is set on mount: the same elements as before a remount get their saved view.
+  function setElements(keepView = false, restore = false) {
     const elements = toElements(model.elements, model.show_versions, model.show_latest, model.stale_months);
     // New data starts un-isolated; the layout below already shows everything.
     if (model.isolated) {
@@ -582,6 +622,24 @@ export function render({ model, el }) {
     isolateBtn.classList.remove("active");
     isolateBtn.textContent = "Isolate";
     const before = new Set(cy.nodes().map((n) => n.id()));
+    // The same nodes and edges with new data (a version lookup, a threshold change) are
+    // updated in place: laying out a large graph again takes seconds and moves everything.
+    if (keepView && sameShape(elements)) {
+      cy.batch(() => {
+        for (const ele of elements) cy.getElementById(ele.data.id).data(ele.data);
+      });
+      // As after a relayout, the package under study stays in the middle.
+      const anchor = model.selected ? cy.getElementById(model.selected) : null;
+      if (anchor && !anchor.empty()) {
+        cy.center(anchor);
+        touched = true;
+      }
+      renderLegend();
+      runSearch();
+      highlight();
+      saveView();
+      return false;
+    }
     cy.batch(() => {
       cy.elements().remove();
       cy.add(elements);
@@ -594,16 +652,19 @@ export function render({ model, el }) {
     el.dataset.nodes = cy.nodes().length;
     el.dataset.edges = cy.edges().length;
     renderLegend();
+    const restored = restore && restoreView();
     const anchor = keepView && model.selected ? cy.getElementById(model.selected) : null;
     const keep = similar && anchor && !anchor.empty();
-    runLayout(!keep);
-    if (keep) cy.center(anchor);
-    touched = Boolean(keep);
+    if (!restored) {
+      runLayout(!keep, keep ? anchor : null);
+      touched = Boolean(keep);
+    }
     if (model.selected && cy.getElementById(model.selected).empty()) {
       model.selected = null;
     }
     runSearch();
     highlight();
+    return restored;
   }
 
   // Only explains what is on screen, so a plain graph with nothing selected shows no legend.
@@ -762,27 +823,31 @@ export function render({ model, el }) {
   // Panel may size the component after render; keep fitting until the user
   // takes control of the viewport.
   cy.on("dragpan scrollzoom pinchzoom", () => { touched = true; });
+  // Debounced, since panning fires on every frame.
+  let saveTimer = null;
+  cy.on("viewport dragfree", () => {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(saveView, 400);
+  });
   const observer = new ResizeObserver(() => {
     const width = container.clientWidth;
     const height = container.clientHeight;
     if (!width || !height) return;
     cy.resize();
-    if (touched) return;
-    // Auto picks its layout for the canvas shape, which is unknown until Panel sizes it.
-    const reshaped = layoutSize && (Math.abs(width / layoutSize[0] - 1) > 0.25 ||
-                                    Math.abs(height / layoutSize[1] - 1) > 0.25);
-    if (model.layout === "auto" && reshaped) runLayout();
-    else fitView();
+    if (!touched) fitView();
   });
   observer.observe(container);
-  model.on("remove", () => { observer.disconnect(); cy.destroy(); });
+  model.on("remove", () => { saveView(); observer.disconnect(); cy.destroy(); });
 
   applyTheme();
   applyChrome();
   applyLayoutControls();
   search.value = model.search || "";
-  setElements();
+  const restoredOnMount = setElements(false, true);
 
-  // Node widths are measured with Inter, so lay out again once it has loaded.
-  document.fonts?.load(FONT).then((faces) => { if (faces.length) setElements(); });
+  // Node widths are measured with Inter, so lay out again once it has loaded, unless a
+  // saved view was put back: its layout already used the loaded font.
+  document.fonts?.load(FONT).then((faces) => {
+    if (faces.length && !restoredOnMount) setElements();
+  });
 }

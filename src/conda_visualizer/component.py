@@ -38,14 +38,15 @@ class CytoscapeGraph(JSComponent):
     layout = param.Selector(
         default="auto",
         objects=LAYOUTS,
-        doc="""Cytoscape layout algorithm. ``auto`` uses dagre in whichever of top-down or
-        left-right fits the canvas better, and fcose when neither keeps labels readable.""",
+        doc="""Cytoscape layout algorithm. ``auto`` uses ELK in ``rank_dir``, or fcose for
+        graphs over 300 packages or 800 edges, which no hierarchy keeps readable.""",
     )
 
     rank_dir = param.Selector(
         default="TB",
         objects=["TB", "LR", "BT", "RL"],
-        doc="Direction of hierarchical layouts; ``auto`` picks its own.",
+        doc="""Where hierarchical layouts put dependents: ``TB`` puts the packages you installed
+        at the bottom and their dependencies above them, ``LR`` puts them on the right.""",
     )
 
     selected = param.String(default=None, allow_None=True, doc="Id of the selected node.")
@@ -71,6 +72,14 @@ class CytoscapeGraph(JSComponent):
         default=24,
         bounds=(0, None),
         doc="Mark packages whose newest release is at least this many months old; 0 disables.",
+    )
+
+    view_state = param.Dict(
+        default=None,
+        allow_None=True,
+        doc="""Node positions, zoom and pan of the drawn graph, saved by the browser. A graph
+        rendered again for the same elements, as when a tab switch remounts it, restores
+        this instead of laying out and fitting afresh. New elements clear it.""",
     )
 
     isolated = param.Boolean(
@@ -113,6 +122,13 @@ class CytoscapeGraph(JSComponent):
         params.setdefault("min_height", 400)
         super().__init__(**params)
         self._dblclick_callbacks: list[Callable[[str], None]] = []
+        self.param.watch(self._forget_view, "elements")
+
+    def _forget_view(self, event) -> None:
+        # A saved view belongs to the elements it was drawn from; ``keep_view`` updates
+        # (new data on the same graph) keep it, and the browser saves the result again.
+        if not (event.new or {}).get("keep_view"):
+            self.view_state = None
 
     def on_dblclick(self, callback: Callable[[str], None]) -> None:
         """Register ``callback(node_id)`` for node double clicks."""
