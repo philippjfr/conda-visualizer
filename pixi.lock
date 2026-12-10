@@ -9439,6 +9439,7 @@ packages:
   requires_dist:
   - networkx>=3
   - packaging
+  - pandas
   - panel-material-ui>=0.10
   - panel>=1.8
   - param>=2
