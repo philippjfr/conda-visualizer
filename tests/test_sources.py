@@ -15,6 +15,7 @@ from conda_visualizer.sources import (
     SourceError,
     channel_name,
     load,
+    match_spec,
     open_source,
     parse_filename,
     parse_requires_dist,
@@ -229,3 +230,32 @@ def test_named_environment(monkeypatch, prefix):
     assert isinstance(source, PrefixSource) and source.prefix == Path(prefix)
     with pytest.raises(SourceError):
         open_source("does-not-exist")
+
+
+def test_defaults_channel_expands_to_anaconda_main(tmp_path):
+    path = tmp_path / "environment.yml"
+    path.write_text(
+        "channels:\n  - defaults\n  - conda-forge\n  - https://repo.anaconda.com/pkgs/main\n"
+        "dependencies:\n  - python\n"
+    )
+    assert open_source(path).channels == [
+        "https://repo.anaconda.com/pkgs/main",
+        "https://repo.anaconda.com/pkgs/r",
+        "conda-forge",
+    ]
+
+
+@pytest.mark.skipif(sources.rattler is None, reason="needs py-rattler")
+@pytest.mark.parametrize(
+    ("spec", "version", "build"),
+    [
+        # How ``conda env export`` pins every package.
+        ("_openmp_mutex=4.5=52_llvm", "==4.5", "52_llvm"),
+        ("python=3.14.0=h1234_0_cp314", "==3.14.0", "h1234_0_cp314"),
+        ("numpy>=2", ">=2", None),
+    ],
+)
+def test_exported_build_pins_parse(spec, version, build):
+    parsed = match_spec(spec)
+    assert str(parsed.version) == version
+    assert parsed.build == build

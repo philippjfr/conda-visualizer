@@ -10,6 +10,7 @@ current graph so the differences can be drawn.
 from __future__ import annotations
 
 import functools
+import gzip
 import json
 import urllib.parse
 import urllib.request
@@ -136,9 +137,13 @@ def fetch_availability(
     _require_rattler()
     channels = channels or graph_channels(graph)
     platform = platform or graph_platform(graph)
-    pypi = fetch_pypi(sorted(_pypi_nodes(graph)))
+    # PyPI answers one package per request, so its lookups run alongside the channel query.
+    pool = ThreadPoolExecutor(1)
+    pending = pool.submit(fetch_pypi, sorted(_pypi_nodes(graph)))
+    pool.shutdown(wait=False)
     names = sorted(_conda_nodes(graph))
     if not names:
+        pypi = pending.result()
         return Availability(
             versions={n: [i["version"]] for n, i in pypi.items()},
             released={n: i["released"] for n, i in pypi.items() if i["released"]},
@@ -184,7 +189,7 @@ def fetch_availability(
         )
         if stamp:
             released[name] = stamp.date().isoformat()
-    for name, info in pypi.items():
+    for name, info in pending.result().items():
         versions[name] = [info["version"]]
         if info["released"]:
             released[name] = info["released"]
@@ -201,9 +206,15 @@ def _pypi_nodes(graph: DependencyGraph) -> dict[str, dict]:
 def _pypi_latest(name: str, timeout: float = 15) -> dict | None:
     """Newest release of ``name`` on PyPI and the date its first file was uploaded."""
     url = PYPI_JSON.format(name=urllib.parse.quote(name))
+    # The project JSON lists every release, several MB for long-lived projects; gzip cuts
+    # that about sixfold.
+    request = urllib.request.Request(url, headers={"Accept-Encoding": "gzip"})
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as response:
-            data = json.load(response)
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read()
+            if response.headers.get("Content-Encoding") == "gzip":
+                body = gzip.decompress(body)
+            data = json.loads(body)
     except (OSError, ValueError):
         return None
     version = data.get("info", {}).get("version")
@@ -216,7 +227,8 @@ def fetch_pypi(names: list[str]) -> dict[str, dict]:
     """``name -> {"version", "released"}`` from the PyPI JSON API, skipping unreachable names."""
     if not names:
         return {}
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    # Each lookup is one small request that mostly waits on the network.
+    with ThreadPoolExecutor(max_workers=32) as pool:
         found = dict(zip(names, pool.map(_pypi_latest, names), strict=True))
     return {n: info for n, info in found.items() if info and info.get("version")}
 

@@ -491,7 +491,9 @@ class EnvironmentFileSource(Source):
 
     @property
     def channels(self) -> list[str]:
-        return [c for c in self.data.get("channels") or ["conda-forge"] if c != "nodefaults"]
+        return expand_channels(
+            [c for c in self.data.get("channels") or ["conda-forge"] if c != "nodefaults"]
+        )
 
     @property
     def specs(self) -> tuple[list[str], list[str]]:
@@ -558,13 +560,42 @@ def run_sync(coro):
         return pool.submit(asyncio.run, coro).result()
 
 
+#: What conda's ``defaults`` alias means without a ``.condarc`` (rattler has no alias for it).
+DEFAULTS = [
+    "https://repo.anaconda.com/pkgs/main",
+    "https://repo.anaconda.com/pkgs/r",
+]
+
+
+def expand_channels(channels: list[str]) -> list[str]:
+    """Replace ``defaults`` with the channels it stands for, keeping order and dropping repeats."""
+    out = []
+    for channel in channels:
+        for each in DEFAULTS if channel == "defaults" else [channel]:
+            if each.rstrip("/") not in (c.rstrip("/") for c in out):
+                out.append(each)
+    return out
+
+
+def match_spec(spec: str):
+    """Parse ``spec`` the way conda does.
+
+    ``conda env export`` pins builds as ``name=version=build``, which rattler only accepts
+    when parsing leniently; ``rattler.solve`` parses strings strictly and rejects them.
+    """
+    try:
+        return rattler.MatchSpec(spec, strict=False)
+    except Exception as exc:
+        raise SourceError(f"Invalid package spec {spec!r}: {exc}") from exc
+
+
 def solve(specs: list[str], channels: list[str], platform: str):
     if rattler is None:
         raise SourceError("Solving environment.yml requires py-rattler")
     return run_sync(
         rattler.solve(
             sources=channels,
-            specs=specs,
+            specs=[match_spec(s) for s in specs],
             platforms=[platform, "noarch"],
             virtual_packages=_virtual_packages(platform),
         )
