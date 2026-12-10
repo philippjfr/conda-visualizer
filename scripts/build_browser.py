@@ -6,7 +6,7 @@ which a browser cannot fetch, so the wheel has to be served from somewhere.
 
     python scripts/build_browser.py --base-url http://localhost:8123
     python scripts/build_browser.py \\
-        --base-url https://cdn.holoviz.org/panel-conda-visualizer/v0.1.0a1/app
+        --base-url https://cdn.holoviz.org/panel-conda-visualizer/v0.2.0/app
 
 The Panel and Bokeh versions loaded in the browser are the ones installed where
 this runs. To convert with a different Panel than the build environment, build
@@ -112,17 +112,18 @@ def main(argv=None) -> None:
 
     # Prerendering runs the app here; make it render the browser UI, not this machine's envs.
     os.environ["CONDA_VISUALIZER_BROWSER"] = "1"
+    # Released Panel has no bundle/offline arguments; pass them only when asked for.
+    bundling = {"bundle": True, "offline": args.offline} if args.bundle else {}
     convert_apps(
         [str(ROOT / "browser" / "index.py")],
         dest_path=str(out),
         runtime=args.runtime,
         requirements=[requirement],
         panel_version=args.panel_version,
-        bundle=args.bundle,
-        offline=args.offline,
         build_index=False,
         build_pwa=not args.standalone,
         title="Conda Visualizer",
+        **bundling,
     )
     if args.offline:
         bundle_material_ui(out)
