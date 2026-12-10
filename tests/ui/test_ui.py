@@ -763,3 +763,68 @@ def test_tab_switch_keeps_the_graph_view(page, prefix, monkeypatch):
     assert after["pan"] == pytest.approx(before["pan"], abs=1)
     assert after["lib"] == pytest.approx(before["lib"], abs=1)
     assert cy(page, "cy.$('.focus').map((n) => n.id())") == ["lib"]
+
+
+def test_update_button_previews_newest_version_and_chips_fit(page, prefix, tmp_path, monkeypatch):
+    monkeypatch.setattr(app_module, "discovered_environments", lambda: {})
+    channel = make_channel(
+        tmp_path,
+        {
+            "app": {"1.0": ("py_0", ["lib >=1", "python >=3.10", "__glibc >=2.17"])},
+            "tool": {"2.0": ("h0", ["lib", "ghost"])},
+            "ghost": {"1.0": ("h", [])},
+            "lib": {"1.5": ("h1", ["base"]), "2.0": ("h1", ["base >=1", "helper"])},
+            "helper": {"1.0": ("h", [])},
+            "base": {"0.1": ("h2", []), "1.0": ("h2", [])},
+            "python": {"3.12.0": ("h3", ["base"])},
+        },
+    )
+    explorer = Explorer(source=str(prefix))
+    explorer._updates.channels = [channel]
+    serve_component(page, explorer)
+    wait_for_nodes(page, len(explorer.view))
+    check_latest(page)
+    wait_until(lambda: explorer._updates.availability is not None, page)
+    explorer._graph.selected = "lib"
+    page.get_by_role("button", name="Update to 2.0").click()
+    wait_until(lambda: explorer._updates.plan is not None, page)
+    wait_until(lambda: cy(page, "cy.$id('lib').data('change')") == "upgrade", page)
+    chip = page.locator(".MuiChip-root", has_text="1.5 → 2.0")
+    expect(chip).to_be_visible()
+    expect(page.get_by_role("button", name="Update to 2.0")).to_be_hidden()
+    panel = page.locator(".MuiPaper-outlined").filter(has_text="Package").last.bounding_box()
+    for each in page.locator(".MuiPaper-outlined .MuiChip-root").all():
+        if each.is_visible():
+            box = each.bounding_box()
+            assert box["x"] + box["width"] <= panel["x"] + panel["width"]
+
+
+def test_details_chips_wrap_inside_the_panel(page, prefix, monkeypatch):
+    monkeypatch.setattr(app_module, "discovered_environments", lambda: {})
+    explorer = Explorer(source=str(prefix))
+    full = explorer.full.copy()
+    # A development build's version, a newer release and an old one: four chips in one row.
+    full.graph.nodes["lib"].update(
+        version="1.23.0b5.post1.dev17+gb9cab0ced.d20260531",
+        latest="1.23.2",
+        requested=True,
+        released="2015-01-01",
+    )
+    explorer.full = full
+    serve_component(page, explorer)
+    wait_for_nodes(page, len(explorer.view))
+    explorer._graph.selected = "lib"
+    panel = page.locator(".MuiPaper-outlined").filter(has_text="Package").last
+    expect(panel.locator(".MuiChip-root", has_text="1.23.2 available")).to_be_visible()
+    box = panel.bounding_box()
+    tops = set()
+    for chip in panel.locator(".MuiChip-root").all():
+        if chip.is_visible():
+            b = chip.bounding_box()
+            assert b["x"] + b["width"] <= box["x"] + box["width"]
+            tops.add(round(b["y"]))
+    assert len(tops) > 1
+    for button in panel.locator("button.MuiButton-root").all():
+        if button.is_visible():
+            b = button.bounding_box()
+            assert b["x"] + b["width"] <= box["x"] + box["width"]

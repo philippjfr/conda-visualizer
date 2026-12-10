@@ -248,6 +248,8 @@ class Explorer(pn.viewable.Viewer):
             sizing_mode="stretch_width",
             styles={"font-size": "13px", "opacity": "0.8"},
         )
+        # See UpdatesPanel: HTML panes are toggled through a wrapper.
+        self._focus_hint_box = pmui.Column(self._focus_hint, margin=0)
         self._direction = pmui.RadioButtonGroup.from_param(
             self.param.direction, size="small", sizing_mode="stretch_width"
         )
@@ -402,7 +404,7 @@ class Explorer(pn.viewable.Viewer):
             pmui.Divider(margin=(10, 0)),
             self._section("Focus", margin=(5, 10, 0, 10)),
             pmui.Row(self._focus_chip, margin=(0, 5)),
-            self._focus_hint,
+            self._focus_hint_box,
             self._direction,
             pmui.Row(
                 pmui.Typography("Depth", variant="body2", margin=(10, 10, 0, 10)),
@@ -484,6 +486,7 @@ class Explorer(pn.viewable.Viewer):
         self._details.on_focus = lambda name: setattr(self, "focus", name)
         self._details.on_isolate = self._toggle_isolate
         self._details.on_close = lambda: setattr(self._graph, "selected", None)
+        self._details.on_update = self._preview_update
         self._table.on_click(self._on_row_click)
         self._updates.table.on_click(self._on_row_click)
         self._updates.param.watch(self._on_current, "current")
@@ -716,7 +719,7 @@ class Explorer(pn.viewable.Viewer):
 
     def _sync_focus_controls(self):
         self._focus_chip.param.update(label=self.focus or "", visible=self.focus is not None)
-        self._focus_hint.visible = self.focus is None
+        self._focus_hint_box.visible = self.focus is None
         # Depth only limits a focused view, so without a focus it reads as "All".
         self._depth.disabled = self.focus is None
         self._depth.value = self.depth or 11
@@ -745,6 +748,11 @@ class Explorer(pn.viewable.Viewer):
             icon="select_all" if event.new else "filter_center_focus",
             description="Show all packages" if event.new else ISOLATE_TIP,
         )
+
+    def _preview_update(self, name: str, version: str) -> None:
+        """Preview switching ``name`` to ``version``, from the details' Update button."""
+        self._updates.param.update(package=name, version=version)
+        pn.state.execute(self._updates.preview_async, schedule=True)
 
     def _toggle_isolate(self, *_):
         self._graph.isolated = not self._graph.isolated
