@@ -336,24 +336,51 @@ def star(n):
     return {"nodes": nodes, "edges": edges}
 
 
-def test_auto_layout_picks_orientation_for_canvas(page):
+def test_auto_layout_is_elk_in_the_chosen_direction(page):
     graph = CytoscapeGraph(elements=chain(6), height=400, width=1000)
     serve_component(page, graph)
     wait_for_nodes(page, 6)
-    # A chain is tall in TB, so a wide canvas gets LR.
     root = page.locator(".cy-container").locator("xpath=..")
-    wait_until(lambda: root.get_attribute("data-layout") == "dagre-LR", page)
-    assert page.locator(".cy-toolbar select").nth(1).is_disabled()
-    graph.layout = "dagre"
+    wait_until(lambda: root.get_attribute("data-layout") == "elk-NETWORK_SIMPLEX", page)
+    # The direction applies to auto, since it is ELK below the size limit.
     expect(page.locator(".cy-toolbar select").nth(1)).to_be_enabled()
+    graph.layout = "grid"
+    expect(page.locator(".cy-toolbar select").nth(1)).to_be_disabled()
 
 
-def test_auto_layout_falls_back_to_fcose_and_overview(page):
+@pytest.mark.parametrize("layout", ["elk", "dagre"])
+def test_hierarchies_put_dependents_after_their_dependencies(page, layout):
+    # p0 depends on p1, ..., p4 on p5: p0 is the leaf, the package that was installed.
+    graph = CytoscapeGraph(elements=chain(6), layout=layout, height=500, width=800)
+    serve_component(page, graph)
+    wait_for_nodes(page, 6)
+    position = "cy.$id('{}').position('{}')"
+    wait_until(
+        lambda: cy(page, position.format("p0", "y")) > cy(page, position.format("p5", "y")), page
+    )
+    graph.rank_dir = "LR"
+    wait_until(
+        lambda: cy(page, position.format("p0", "x")) > cy(page, position.format("p5", "x")), page
+    )
+
+
+def test_auto_layout_uses_fcose_for_large_graphs(page):
+    graph = CytoscapeGraph(elements=star(320), height=400, width=600)
+    serve_component(page, graph)
+    wait_for_nodes(page, 321)
+    root = page.locator(".cy-container").locator("xpath=..")
+    wait_until(lambda: root.get_attribute("data-layout") == "fcose", page)
+    # Chosen from the size alone, without trial layouts.
+    assert int(root.get_attribute("data-layout-ms")) < 1500
+
+
+def test_wide_graphs_switch_to_the_overview_style(page):
     graph = CytoscapeGraph(elements=star(150), height=400, width=600)
     serve_component(page, graph)
     wait_for_nodes(page, 151)
     root = page.locator(".cy-container").locator("xpath=..")
-    wait_until(lambda: root.get_attribute("data-layout") == "fcose", page)
+    # 151 packages but 150 edges: small enough for ELK, which is too wide to label here.
+    wait_until(lambda: (root.get_attribute("data-layout") or "").startswith("elk"), page)
     # Too far out for labels: the overview style replaces the boxes.
     wait_until(lambda: root.get_attribute("data-overview") == "1", page)
     assert cy(page, "cy.$id('core').hasClass('overview')")
@@ -685,3 +712,54 @@ def test_stale_packages_turn_red_and_follow_the_threshold(page):
     graph.stale_months = 0
     wait_until(lambda: cy(page, "cy.$id('old').data('stale')") == 0, page)
     expect(page.locator(".cy-legend")).to_be_hidden()
+
+
+def test_elk_uses_network_simplex_only_on_small_graphs(page):
+    # A chain stays far below the edge limit; a 260-package star (260 edges) is above it.
+    graph = CytoscapeGraph(elements=chain(6), layout="elk", height=500, width=800)
+    serve_component(page, graph)
+    wait_for_nodes(page, 6)
+    root = page.locator(".cy-container").locator("xpath=..")
+    wait_until(lambda: root.get_attribute("data-layout") == "elk-NETWORK_SIMPLEX", page)
+
+    graph.elements = star(260)
+    wait_for_nodes(page, 261)
+    wait_until(lambda: root.get_attribute("data-layout") == "elk-BRANDES_KOEPF", page)
+    # NETWORK_SIMPLEX took seconds at this size; the default placement stays well under one.
+    assert int(root.get_attribute("data-layout-ms")) < 1500
+
+
+def test_new_data_on_the_same_graph_updates_without_a_relayout(page):
+    elements = chain(6)
+    graph = CytoscapeGraph(elements=elements, layout="dagre", height=500, width=800)
+    serve_component(page, graph)
+    wait_for_nodes(page, 6)
+    before = cy(page, "cy.nodes().map((n) => [n.id(), n.position()])")
+    nodes = [{**n, "released": "2015-01-01"} for n in elements["nodes"]]
+    graph.elements = {**elements, "nodes": nodes, "keep_view": True}
+    wait_until(lambda: cy(page, "cy.$id('p0').data('stale')") == 1, page)
+    assert cy(page, "cy.nodes().map((n) => [n.id(), n.position()])") == before
+
+
+def test_tab_switch_keeps_the_graph_view(page, prefix, monkeypatch):
+    monkeypatch.setattr(app_module, "discovered_environments", lambda: {})
+    explorer = Explorer(source=str(prefix))
+    serve_component(page, explorer)
+    wait_for_nodes(page, len(explorer.view))
+    explorer._graph.selected = "lib"
+    box = page.locator(".cy-container").bounding_box()
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    for _ in range(3):
+        page.mouse.wheel(0, -300)
+        page.wait_for_timeout(120)
+    wait_until(lambda: (explorer._graph.view_state or {}).get("touched"), page)
+    state = "({zoom: cy.zoom(), pan: cy.pan(), lib: cy.$id('lib').position()})"
+    before = cy(page, state)
+    page.get_by_role("tab", name="Packages").first.click()
+    page.get_by_role("tab", name="Graph").click()
+    wait_for_nodes(page, len(explorer.view))
+    wait_until(lambda: cy(page, "cy.zoom()") == pytest.approx(before["zoom"]), page)
+    after = cy(page, state)
+    assert after["pan"] == pytest.approx(before["pan"], abs=1)
+    assert after["lib"] == pytest.approx(before["lib"], abs=1)
+    assert cy(page, "cy.$('.focus').map((n) => n.id())") == ["lib"]
