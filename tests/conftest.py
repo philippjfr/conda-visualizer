@@ -1,4 +1,5 @@
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -47,6 +48,41 @@ def prefix(tmp_path) -> Path:
     (dist / "INSTALLER").write_text("pip\n")
     (dist / "REQUESTED").write_text("")
     return tmp_path / "env"
+
+
+def write_dist(site: Path, name: str, version: str, files=(), requires=(), installer="pip"):
+    """A ``.dist-info`` with METADATA and a RECORD listing ``(path, sha256, size)`` files."""
+    dist = site / f"{name}-{version}.dist-info"
+    dist.mkdir(parents=True)
+    reqs = "".join(f"Requires-Dist: {r}\n" for r in requires)
+    (dist / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n{reqs}"
+    )
+    (dist / "INSTALLER").write_text(f"{installer}\n")
+    (dist / "RECORD").write_text("".join(f"{p},sha256={h},{s}\n" for p, h, s in files))
+    return dist
+
+
+@pytest.fixture
+def venv(tmp_path) -> Path:
+    """A virtualenv where numpy and scipy each bundle libgfortran and pyarrow bundles libarrow."""
+    root = tmp_path / "venv"
+    site = root / "lib" / "python3.12" / "site-packages"
+    root.mkdir()
+    (root / "pyvenv.cfg").write_text("home = /usr/bin\nversion = 3.12.4\n")
+    write_dist(site, "numpy", "2.1.0", [
+        ("numpy.libs/libgfortran-040039e1.so.5.0.0", "aaa", "100"),
+        ("numpy.libs/libscipy_openblas64_-ff651d7f.so", "bbb", "200"),
+        ("numpy/_core/_multiarray_umath.cpython-312-x86_64-linux-gnu.so", "ccc", "50"),
+    ])  # fmt: skip
+    write_dist(site, "scipy", "1.14.0", [
+        ("scipy.libs/libgfortran-8f1e9814.so.5.0.0", "ddd", "100"),
+        ("scipy.libs/libquadmath-96973f99.so.0.0.0", "eee", "30"),
+    ], requires=["numpy>=1.23"])  # fmt: skip
+    write_dist(site, "pyarrow", "17.0.0", [("pyarrow/libarrow.so.1700", "fff", "900")])
+    write_dist(site, "pip", "24.0", [("pip/__init__.py", "ggg", "1")])
+    (site / "pyarrow-17.0.0.dist-info" / "REQUESTED").write_text("")
+    return root
 
 
 def _pixi_lock(version: int) -> str:
@@ -168,11 +204,20 @@ def conda_lock(tmp_path) -> Path:
     return path
 
 
-def make_channel(root: Path, packages: dict[str, dict[str, tuple[str, list[str]]]]) -> str:
+def make_channel(
+    root: Path,
+    packages: dict[str, dict[str, tuple[str, list[str]]]],
+    timestamps: dict[tuple[str, str], str] | None = None,
+) -> str:
     """Write a local conda channel and return its URL.
 
     ``packages`` maps name -> {version: (build, depends)}; everything is linux-64.
+    ``timestamps`` maps (name, version) -> ISO date of that build.
     """
+    stamps = {
+        key: int(datetime.fromisoformat(day).replace(tzinfo=UTC).timestamp() * 1000)
+        for key, day in (timestamps or {}).items()
+    }
     records = {
         f"{name}-{version}-{build}.conda": {
             "name": name,
@@ -182,6 +227,7 @@ def make_channel(root: Path, packages: dict[str, dict[str, tuple[str, list[str]]
             "depends": depends,
             "subdir": "linux-64",
             "size": 1,
+            **({"timestamp": stamps[name, version]} if (name, version) in stamps else {}),
         }
         for name, versions in packages.items()
         for version, (build, depends) in versions.items()

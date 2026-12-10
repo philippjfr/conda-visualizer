@@ -1,13 +1,19 @@
 import asyncio
+import io
 import json
+from datetime import date
 
 import pytest
 
 pytest.importorskip("rattler")
 
+from conda_visualizer import cli as cli_module
+from conda_visualizer import updates
 from conda_visualizer.cli import main
 from conda_visualizer.graph import DependencyGraph
+from conda_visualizer.sources import load
 from conda_visualizer.updates import (
+    Availability,
     UpdateError,
     _is_prerelease,
     _version,
@@ -16,10 +22,12 @@ from conda_visualizer.updates import (
     graph_channels,
     graph_platform,
     has_requested,
+    is_stale,
     newer_available,
     outdated,
     plan_change,
     relax_spec,
+    stale,
     with_availability,
 )
 from conda_visualizer.updates_panel import UpdatesPanel
@@ -356,3 +364,118 @@ def test_relax_spec():
     assert relax_spec("python=3.13=*_cp313") == "python"
     assert relax_spec("pkg[version='>=2']") == "pkg[version='>=2']"
     assert relax_spec("not a [ spec") == "not"
+
+
+# Recency --------------------------------------------------------------------
+
+
+@pytest.fixture
+def dated_channel(tmp_path):
+    """``lib`` 2.0 was rebuilt in 2026 and last released long ago otherwise."""
+    return make_channel(
+        tmp_path,
+        {
+            name: {version: ("0", depends) for version, depends in versions.items()}
+            for name, versions in CHANNEL.items()
+        },
+        timestamps={
+            ("lib", "1.5"): "2019-01-01",
+            ("lib", "2.0"): "2026-05-01",
+            ("base", "1.0"): "2020-06-15",
+            ("app", "2.0"): "2021-02-01",
+        },
+    )
+
+
+def test_released_is_the_newest_version_date(dated_channel, monkeypatch):
+    monkeypatch.setattr(updates, "fetch_pypi", lambda names: {})
+    graph = installed(dated_channel, {"app": "1.0", "lib": "1.5", "base": "0.2", "shim": "1.0"})
+    availability = fetch_availability(graph)
+    assert availability.released == {"lib": "2026-05-01", "base": "2020-06-15", "app": "2021-02-01"}
+    annotated = with_availability(graph, availability)
+    # The installed lib is from 2019, but the project released 2.0 recently, so it is not stale.
+    assert annotated.node("lib")["released"] == "2026-05-01"
+    assert stale(annotated, 24, today=date(2026, 12, 3)) == ["app", "base"]
+    assert stale(annotated, 72, today=date(2026, 12, 3)) == ["base"]
+    assert stale(annotated, 0, today=date(2026, 12, 3)) == []
+
+
+@pytest.mark.parametrize(
+    ("released", "months", "expected"),
+    [
+        ("2024-12-03", 24, True),
+        ("2024-12-04", 24, False),
+        ("2026-11-30", 1, False),
+        ("2026-11-03", 1, True),
+        (None, 24, False),
+        ("not a date", 24, False),
+    ],
+)
+def test_is_stale_counts_whole_months(released, months, expected):
+    assert is_stale(released, months, today=date(2026, 12, 3)) is expected
+
+
+def test_pypi_packages_get_release_dates_and_newer_versions(venv, monkeypatch):
+    calls = []
+
+    def fake(names):
+        calls.append(names)
+        return {"pyarrow": {"version": "18.0.0", "released": "2022-03-01"}}
+
+    monkeypatch.setattr(updates, "fetch_pypi", fake)
+    graph = load(venv)
+    annotated = with_availability(graph, fetch_availability(graph, channels=["conda-forge"]))
+    assert calls == [["numpy", "pip", "pyarrow", "scipy"]]
+    node = annotated.node("pyarrow")
+    assert node["released"] == "2022-03-01"
+    assert node["latest"] == "18.0.0" and node["outdated"]
+    assert outdated(annotated) == [{"name": "pyarrow", "version": "17.0.0", "latest": "18.0.0"}]
+    # Vendored libraries are not packages and get no lookups.
+    assert "released" not in annotated.node("libgfortran")
+
+
+def test_pypi_lookup_reads_the_json_api(monkeypatch):
+    payload = {
+        "info": {"version": "2.0"},
+        "urls": [
+            {"upload_time_iso_8601": "2024-04-02T10:00:00Z"},
+            {"upload_time_iso_8601": "2024-04-01T09:00:00Z"},
+        ],
+    }
+
+    class Response(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    seen = []
+
+    def urlopen(url, timeout):
+        seen.append(url)
+        if "missing" in url:
+            raise OSError("404")
+        return Response(json.dumps(payload).encode())
+
+    monkeypatch.setattr(updates.urllib.request, "urlopen", urlopen)
+    found = updates.fetch_pypi(["requests", "missing"])
+    assert found == {"requests": {"version": "2.0", "released": "2024-04-01"}}
+    assert "https://pypi.org/pypi/requests/json" in seen
+
+
+def test_released_survives_dot_round_trip(dated_channel, monkeypatch):
+    monkeypatch.setattr(updates, "fetch_pypi", lambda names: {})
+    graph = installed(dated_channel, {"app": "1.0", "lib": "1.5", "base": "0.2", "shim": "1.0"})
+    annotated = with_availability(graph, fetch_availability(graph))
+    reloaded = load(annotated.to_dot().encode(), filename="graph.dot")
+    assert reloaded.node("base")["released"] == "2020-06-15"
+
+
+def test_cli_stale(prefix, monkeypatch, capsys):
+    def fake(graph, channels=None, platform=None):
+        return Availability(released={"app": "2020-01-01", "lib": "2026-01-01"})
+
+    monkeypatch.setattr(cli_module, "fetch_availability", fake)
+    main(["stale", "-p", str(prefix), "--months", "24", "--json"])
+    assert json.loads(capsys.readouterr().out) == [{"name": "app", "released": "2020-01-01"}]

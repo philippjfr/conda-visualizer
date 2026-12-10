@@ -1,4 +1,5 @@
 import json
+from datetime import date
 
 import param
 import pytest
@@ -274,3 +275,33 @@ def test_newer_version_chip_ignores_marker_scope(prefix):
     explorer._graph.selected = "lib"
     assert explorer._details._latest_chip.visible
     assert "9.0" in explorer._details._latest_chip.label
+
+
+def test_details_show_release_and_stale(prefix):
+    explorer = Explorer(source=str(prefix))
+    explorer.full = explorer.full.copy()
+    explorer.full.graph.nodes["lib"]["released"] = "2019-01-01"
+    explorer.full.graph.nodes["base"]["released"] = date.today().isoformat()
+    explorer._update_details()
+    details = explorer._details
+    assert details.stale.items == [{"name": "lib", "value": "2019-01-01"}]
+    assert "stale (24+ months)" in details._tiles.object
+    explorer._graph.selected = "lib"
+    assert details._stale_chip.visible and "24+" in details._stale_chip.label
+    assert "2019-01-01" in details.meta.object and 'class="stale"' in details.meta.object
+    # Raising the threshold past the release date clears the marker.
+    explorer._graph.stale_months = 1200
+    assert not details._stale_chip.visible
+    explorer._graph.selected = "base"
+    assert not details._stale_chip.visible
+
+
+def test_details_list_vendored_copies(venv):
+    explorer = Explorer(source=str(venv))
+    details = explorer._details
+    assert details.dupes.items[0]["name"] == "libgfortran"
+    explorer._graph.selected = "libgfortran"
+    assert details.copies.visible and not details.depends.visible
+    assert [i["name"] for i in details.copies.items] == ["numpy", "scipy"]
+    assert details.copies.items[0]["value"].startswith("5.0.0 · numpy.libs/")
+    assert "2 in 2 packages (2 distinct files)" in details.meta.object

@@ -20,7 +20,7 @@ const PALETTES = {
     panel: "rgba(255,255,255,0.96)", link: "#594AC8",
     up_bg: "#DEFFAA", up: "#068F35", down_bg: "#CCC6FF", down: "#443998",
     add_bg: "#9CF215", add: "#056B29", rebuild_bg: "#E4E6EB", rebuild: "#6A6D74", remove: "#898D96",
-    legend_bg: "#FFFFFF",
+    legend_bg: "#FFFFFF", stale: "#D00100", stale_bg: "#FFE5E5", native: "#056B29", native_bg: "#F3FFE0",
   },
   dark: {
     bg: "#1F1945", node: "#2E2667", text: "#FFFFFF", muted: "#B8BDC8", edge: "#594AC8", edge_line: "#594AC8",
@@ -29,7 +29,7 @@ const PALETTES = {
     panel: "rgba(46,38,103,0.96)", link: "#A296FE",
     up_bg: "#035420", up: "#5FE419", down_bg: "#443998", down: "#B1A6FF",
     add_bg: "#056B29", add: "#9CF215", rebuild_bg: "#4B4D52", rebuild: "#B8BDC8", remove: "#898D96",
-    legend_bg: "#2E2667",
+    legend_bg: "#2E2667", stale: "#F2504F", stale_bg: "#4A1530", native: "#5FE419", native_bg: "#023E18",
   },
 };
 
@@ -61,6 +61,10 @@ const LANDMARK_HUBS = 3;
 
 // Second label line: what a what-if plan does to the version, else the newest one.
 function versionText(d, showLatest) {
+  if (d.kind === "native") {
+    const copies = d.vendored_by > 1 ? `${d.vendored_by} copies` : "vendored";
+    return d.version ? `${copies} · ${d.version}` : copies;
+  }
   if (d.change === "add") return `+ ${d.version}`;
   if (d.change === "remove") return `${d.version} removed`;
   if (d.change === "rebuild") return `${d.version} rebuilt`;
@@ -74,12 +78,21 @@ function nodeWidth(label, version) {
   return Math.ceil(widest) + 22;
 }
 
-function toElements(elements, showVersions, showLatest) {
+// Whole months from ``released`` (an ISO date) to today, matching updates.is_stale.
+function monthsSince(released, today = new Date()) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(released || "");
+  if (!m) return null;
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  return (today.getFullYear() - y) * 12 + (today.getMonth() + 1 - mo) - (today.getDate() < d ? 1 : 0);
+}
+
+function toElements(elements, showVersions, showLatest, staleMonths) {
   const raw = elements.nodes || [];
   const hubs = new Set(raw.filter((n) => n.in > 0).sort((a, b) => b.in - a.in)
     .slice(0, LANDMARK_HUBS).map((n) => n.id));
   const nodes = raw.map((n) => {
     const label = n.label || n.id;
+    const duplicated = n.kind === "native" && n.vendored_by > 1;
     const version = showVersions ? versionText(n, showLatest) : "";
     return {
       group: "nodes",
@@ -90,7 +103,10 @@ function toElements(elements, showVersions, showLatest) {
         w: nodeWidth(label, version),
         h: version ? 36 : 24,
         leaf: n.in === 0 ? 1 : 0,
-        landmark: n.in === 0 || n.requested || hubs.has(n.id) ? 1 : 0,
+        // Bundled by several packages: the duplication the native node exists to show.
+        duplicated: duplicated ? 1 : 0,
+        stale: staleMonths > 0 && monthsSince(n.released) >= staleMonths ? 1 : 0,
+        landmark: n.in === 0 || n.requested || duplicated || hubs.has(n.id) ? 1 : 0,
       },
     };
   });
@@ -118,6 +134,8 @@ function stylesheet(p, view) {
       "min-zoomed-font-size": MIN_FONT,
     }},
     { selector: 'node[kind = "pypi"]', style: { "border-color": p.pypi } },
+    { selector: 'node[kind = "native"]', style: { shape: "cut-rectangle", "border-color": p.native, "background-color": p.native_bg } },
+    { selector: "node[duplicated = 1]", style: { "border-width": 3, "border-style": "double", "font-weight": 600 } },
     { selector: 'node[kind = "node"]', style: { "border-color": p.node_kind } },
     { selector: 'node[kind = "virtual"]', style: { "border-style": "dashed", "border-color": p.virtual, color: p.muted } },
     { selector: 'node[kind = "missing"]', style: { "border-style": "dashed", "border-color": p.missing, color: p.missing } },
@@ -125,6 +143,7 @@ function stylesheet(p, view) {
     { selector: "node[leaf = 1]", style: { "background-color": p.bg } },
     // A newer version exists: double border (Cytoscape needs a width of 3 or more).
     { selector: "node[?outdated]", style: { "border-style": "double", "border-width": 4 } },
+    { selector: "node[stale = 1]", style: { "border-color": p.stale, "background-color": p.stale_bg, color: p.stale } },
     { selector: 'node[change = "rebuild"]', style: { "background-color": p.rebuild_bg, "border-color": p.rebuild } },
     { selector: 'node[change = "upgrade"]', style: { "background-color": p.up_bg, "border-color": p.up, "border-width": 3 } },
     { selector: 'node[change = "downgrade"]', style: { "background-color": p.down_bg, "border-color": p.down, "border-width": 3 } },
@@ -141,10 +160,13 @@ function stylesheet(p, view) {
       "background-color": p.conda, "background-opacity": 0.45, "border-color": p.conda,
     }},
     { selector: 'node.overview[kind = "pypi"][!change]', style: { "background-color": p.pypi, "border-color": p.pypi } },
+    { selector: 'node.overview[kind = "native"][!change]', style: { shape: "diamond", "background-color": p.native, "border-color": p.native, "background-opacity": 0.7 } },
+    { selector: "node.overview[duplicated = 1]", style: { width: px(16), height: px(16), "border-width": px(3), "border-style": "double" } },
+    { selector: "node.overview[stale = 1][!change]", style: { "background-color": p.stale, "border-color": p.stale, "background-opacity": 0.8 } },
     { selector: "node.overview[leaf = 1][!change]", style: {
       "background-color": p.bg, "background-opacity": 1, "border-width": px(3),
     }},
-    { selector: "node.overview[landmark = 1], node.overview.focus, node.overview.match", style: {
+    { selector: "node.overview[landmark = 1], node.overview[stale = 1], node.overview.focus, node.overview.match", style: {
       label: "data(name)", "text-valign": "bottom", "text-margin-y": px(3), "font-weight": 600,
       "font-size": px(FONT_SIZE), "min-zoomed-font-size": 0,
       "text-outline-color": p.bg, "text-outline-width": px(2.5),
@@ -153,6 +175,7 @@ function stylesheet(p, view) {
       width: 1, "line-color": p.edge_line, "target-arrow-color": p.edge_line, "target-arrow-shape": "triangle",
       "arrow-scale": 0.7, "curve-style": "straight", opacity: 0.8,
     }},
+    { selector: 'edge[spec = "vendored"]', style: { "line-style": "dashed", "line-color": p.native, "target-arrow-color": p.native } },
     { selector: "edge.overview", style: {
       width: px(1), "line-color": p.conda, opacity: 0.3,
       "target-arrow-shape": "none", "curve-style": "haystack",
@@ -455,6 +478,7 @@ export function render({ model, el }) {
     const notes = [
       d.change && `${esc(d.change)}${d.old_version && d.old_version !== d.version ? `: ${esc(d.old_version)} → ${esc(d.version)}` : ""}`,
       d.outdated && d.latest && `newest available: ${esc(d.latest)}`,
+      d.released && `last release: ${esc(d.released)}${d.stale ? " (stale)" : ""}`,
     ].filter(Boolean).join(" · ");
     card.innerHTML = `<div class="cy-tt-title">${esc(d.id)}${d.requested ? ' <span class="cy-tt-tag">requested</span>' : ""}</div>` +
       (meta ? `<div class="cy-card-meta">${meta}</div>` : "") +
@@ -548,7 +572,7 @@ export function render({ model, el }) {
   // With ``keepView`` and a similar set of nodes the zoom stays and the selected package
   // is re-centered, so refreshing the data does not make the package under study jump away.
   function setElements(keepView = false) {
-    const elements = toElements(model.elements, model.show_versions, model.show_latest);
+    const elements = toElements(model.elements, model.show_versions, model.show_latest, model.stale_months);
     // New data starts un-isolated; the layout below already shows everything.
     if (model.isolated) {
       replacing = true;
@@ -609,6 +633,13 @@ export function render({ model, el }) {
       ["rebuild", "Rebuilt", swatch(p.rebuild_bg, p.rebuild)],
     ];
     for (const [key, label, icon] of kinds) if (seen.has(key)) items.push(`${icon}${label}`);
+    if (cy.nodes('[kind = "native"]').length) {
+      items.push(`${swatch(p.native_bg, p.native)}Vendored library`);
+      if (cy.nodes("[duplicated = 1]").length) items.push(`${swatch(p.native_bg, p.native, "double")}Bundled more than once`);
+    }
+    if (cy.nodes("[stale = 1]").length) {
+      items.push(`${swatch(p.stale_bg, p.stale)}No release in ${model.stale_months} months`);
+    }
     if (model.show_latest && cy.nodes("[?outdated]").length) {
       items.push(`${swatch("transparent", p.conda, "double")}Newer version available (↑)`);
     }
@@ -634,7 +665,7 @@ export function render({ model, el }) {
   cy.on("mouseover", "node", (evt) => {
     const d = evt.target.data();
     const rows = [
-      ["version", d.version], ["latest", d.latest], ["was", d.old_version], ["change", d.change],
+      ["version", d.version], ["copies", d.kind === "native" ? `${d.vendored_by} package(s), ${d.builds} distinct file(s)` : undefined], ["latest", d.latest], ["released", d.released], ["was", d.old_version], ["change", d.change],
       ["build", d.build], ["channel", d.channel], ["kind", d.kind],
       ["depends", d.out], ["needed by", d.in],
     ].filter(([, v]) => v !== undefined && v !== "");
@@ -710,7 +741,7 @@ export function render({ model, el }) {
   svgBtn.addEventListener("click", () => exportImage("svg", model.filename));
 
   model.on("elements", () => setElements(Boolean(model.elements.keep_view)));
-  model.on(["show_versions", "show_latest"], () => setElements(true));
+  model.on(["show_versions", "show_latest", "stale_months"], () => setElements(true));
   model.on(["layout", "rank_dir"], () => { applyLayoutControls(); runLayout(); });
   model.on("selected", () => highlight(true));
   model.on("highlight", () => { hlSel.value = model.highlight; highlight(); });

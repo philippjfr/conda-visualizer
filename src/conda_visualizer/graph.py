@@ -32,15 +32,22 @@ NODE_FIELDS = (
     # Set by ``updates``: newest available version and the effect of a what-if change.
     "latest",
     "outdated",
+    # ISO date of the newest upstream release, from the channel or PyPI.
+    "released",
     "change",
     "old_version",
     "old_build",
     "target",
+    # Set on ``native`` nodes: each bundled copy, how many packages bundle the library
+    # and how many distinct binaries those copies are.
+    "copies",
+    "vendored_by",
+    "builds",
 )
 
-#: Node kinds. ``virtual`` and ``missing`` are created implicitly for
-#: dependency names that have no record of their own.
-KINDS = ("conda", "pypi", "virtual", "missing", "node")
+#: Node kinds. ``native`` is a shared library vendored inside wheels; ``virtual`` and
+#: ``missing`` are created implicitly for dependency names that have no record of their own.
+KINDS = ("conda", "pypi", "native", "virtual", "missing", "node")
 
 _SPEC_NAME = re.compile(r"^\s*(?:[^\s:]+::)?([A-Za-z0-9_.\-]+)")
 
@@ -308,7 +315,9 @@ class DependencyGraph:
         nodes = sorted(self.graph.nodes(data=True))
         # Columns that only exist once versions were looked up or a change was previewed.
         optional = [
-            column for column in ("latest", "change") if any(column in data for _, data in nodes)
+            column
+            for column in ("latest", "released", "change")
+            if any(column in data for _, data in nodes)
         ]
         rows = []
         for name, data in nodes:
@@ -353,7 +362,10 @@ class DependencyGraph:
         lines = ["digraph {"]
         if attributes:
             for name, data in sorted(self.graph.nodes(data=True)):
-                attrs = {k: data[k] for k in NODE_FIELDS if k in data and k != "url"}
+                # Copies are a list of records, which DOT attributes cannot carry.
+                attrs = {
+                    k: data[k] for k in NODE_FIELDS if k in data and k not in ("url", "copies")
+                }
                 attrs = ", ".join(f"{k}={q(v)}" for k, v in attrs.items())
                 lines.append(f"  {q(name)} [{attrs}]" if attrs else f"  {q(name)}")
         for s, t, data in sorted(self.graph.edges(data=True)):
