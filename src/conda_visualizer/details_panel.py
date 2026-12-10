@@ -76,6 +76,10 @@ def _html(text: str = "", **params) -> pn.pane.HTML:
     return pn.pane.HTML(text, stylesheets=[CSS], **params)
 
 
+def _section(*objects, **params) -> pmui.Column:
+    return pmui.Column(*objects, sizing_mode="stretch_width", margin=0, **params)
+
+
 def heading(title: str, note: str = "", count: int | None = None, swatch: str = "") -> str:
     icon = f'<i class="{swatch}"></i>' if swatch else ""
     number = f'<span class="count">{count}</span>' if count is not None else ""
@@ -110,6 +114,17 @@ def copies_text(info: dict) -> str:
     return f"{len(copies)} in {info.get('vendored_by', len(copies))} packages ({same})"
 
 
+def change_text(info: dict) -> str:
+    """Short label for a previewed change, e.g. ``2.1 → 2.3``; long words overflow the panel."""
+    change = info.get("change")
+    if not change:
+        return ""
+    old, new = info.get("old_version"), info.get("version")
+    if change in ("upgrade", "downgrade") and old and new:
+        return f"{old} → {new}"
+    return {"add": "added", "remove": "removed", "rebuild": "rebuilt"}.get(change, change)
+
+
 class DetailsPanel(pn.viewable.Viewer):
     """Package details with relations, tree and versions; a summary when nothing is selected.
 
@@ -120,24 +135,39 @@ class DetailsPanel(pn.viewable.Viewer):
 
     def __init__(self, version_controls=None, **params):
         super().__init__(**params)
+        # Previewing needs the solver, which the browser build lacks.
+        self.can_update = version_controls is not None
+        self._latest: str | None = None
         self._select_callbacks: list[Callable[[str], None]] = []
         self.on_focus: Callable[[str | None], None] = lambda name: None
         self.on_isolate: Callable[[], None] = lambda: None
         self.on_close: Callable[[], None] = lambda: None
+        # Called with the package and the version to preview switching to.
+        self.on_update: Callable[[str, str], None] = lambda name, version: None
         self._name: str | None = None
         self._focused = False
 
         # Package view
         self.title = pmui.Typography(variant="h5", margin=(0, 0, 4, 0), sx=TITLE_SX)
         self._close = pmui.IconButton(icon="close", size="small", description="Clear selection")
-        chip = dict(size="small", visible=False)
+        # Development versions run to 40 characters; the label truncates within the panel.
+        chip = dict(
+            size="small",
+            visible=False,
+            sx={
+                "maxWidth": "100%",
+                "& .MuiChip-label": {"overflow": "hidden", "textOverflow": "ellipsis"},
+            },
+        )
         self._version_chip = pmui.Chip(color="primary", **chip)
         self._channel_chip = pmui.Chip(variant="outlined", **chip)
         self._requested_chip = pmui.Chip(
             label="requested", color="success", variant="outlined", **chip
         )
         self._latest_chip = pmui.Chip(color="secondary", variant="outlined", **chip)
-        self._change_chip = pmui.Chip(color="warning", **chip)
+        self._change_chip = pmui.Chip(
+            color="warning", icon="visibility", description="Change in the active preview", **chip
+        )
         self._stale_chip = pmui.Chip(color="error", **chip)
         self._chips = pmui.Row(
             self._version_chip,
@@ -147,9 +177,16 @@ class DetailsPanel(pn.viewable.Viewer):
             self._change_chip,
             self._stale_chip,
             margin=(0, 0, 4, -4),
+            sizing_mode="stretch_width",
+            # Up to six chips share the 370px panel, so they wrap instead of running off it.
+            # ``sx`` reaches the flex box pmui renders; ``styles`` only reaches its host.
+            sx={"flexWrap": "wrap", "rowGap": "6px"},
         )
         self.meta = _html()
         self._focus_btn = pmui.Button(label="Focus", icon="center_focus_strong", size="small")
+        self._update_btn = pmui.Button(
+            icon="upgrade", variant="outlined", color="secondary", size="small", visible=False
+        )
         self._isolate_btn = pmui.Button(
             label="Isolate", icon="filter_center_focus", variant="outlined", size="small"
         )
@@ -158,15 +195,17 @@ class DetailsPanel(pn.viewable.Viewer):
         self._depends_head = _html()
         self._whoneeds_head = _html()
         self.tree = _html(margin=(8, 0))
-        self._copies_head = _html(visible=False)
-        self.copies = PackageList(visible=False, **GREEN_BARS)
+        self._copies_head = _html()
+        self.copies = PackageList(**GREEN_BARS)
+        # Sections toggle as a whole: Panel's HTML pane fails when its own ``visible``
+        # changes before it has rendered.
+        self._copies_section = _section(self._copies_head, self.copies, visible=False)
+        self._depends_section = _section(self._depends_head, self.depends)
+        self._whoneeds_section = _section(self._whoneeds_head, self.whoneeds)
         self.relations = pmui.Column(
-            self._copies_head,
-            self.copies,
-            self._depends_head,
-            self.depends,
-            self._whoneeds_head,
-            self.whoneeds,
+            self._copies_section,
+            self._depends_section,
+            self._whoneeds_section,
             sizing_mode="stretch_width",
         )
         tabs = [("Relations", self.relations), ("Tree", self.tree)]
@@ -190,7 +229,13 @@ class DetailsPanel(pn.viewable.Viewer):
             self.title,
             self._chips,
             self.meta,
-            pmui.Row(self._focus_btn, self._isolate_btn, margin=(4, 0, 0, -10)),
+            pmui.Row(
+                self._focus_btn,
+                self._isolate_btn,
+                self._update_btn,
+                margin=(4, 0, 0, -10),
+                sx={"flexWrap": "wrap", "rowGap": "6px"},
+            ),
             self.tabs,
             sizing_mode="stretch_width",
             visible=False,
@@ -204,14 +249,18 @@ class DetailsPanel(pn.viewable.Viewer):
         self.leaves = PackageList(empty="No leaves", **GREEN_BARS)
         self._hubs_head = _html(heading("Most needed", "dependents"), margin=(12, 0, 0, 0))
         self.hubs = PackageList(empty="No dependencies")
-        self._dupes_head = _html(
-            heading("Vendored more than once", "copies"), margin=(12, 0, 0, 0), visible=False
+        self.dupes = PackageList(**GREEN_BARS)
+        self._dupes_section = _section(
+            _html(heading("Vendored more than once", "copies"), margin=(12, 0, 0, 0)),
+            self.dupes,
+            visible=False,
         )
-        self.dupes = PackageList(visible=False, **GREEN_BARS)
-        self._stale_head = _html(
-            heading("Stale", "last release", swatch="stale"), margin=(12, 0, 0, 0), visible=False
+        self.stale = PackageList(bar_color=ERROR, bar_color_dark=ERROR)
+        self._stale_section = _section(
+            _html(heading("Stale", "last release", swatch="stale"), margin=(12, 0, 0, 0)),
+            self.stale,
+            visible=False,
         )
-        self.stale = PackageList(visible=False, bar_color=ERROR, bar_color_dark=ERROR)
         self._lists = (
             self.depends, self.whoneeds, self.copies, self.leaves, self.hubs, self.dupes, self.stale
         )  # fmt: skip
@@ -224,10 +273,8 @@ class DetailsPanel(pn.viewable.Viewer):
             self.leaves,
             self._hubs_head,
             self.hubs,
-            self._dupes_head,
-            self.dupes,
-            self._stale_head,
-            self.stale,
+            self._dupes_section,
+            self._stale_section,
             _html(HINT, margin=(16, 0, 0, 0)),
             sizing_mode="stretch_width",
         )
@@ -237,6 +284,7 @@ class DetailsPanel(pn.viewable.Viewer):
         self._close.on_click(lambda event: self.on_close())
         self._focus_btn.on_click(lambda event: self.on_focus(None if self._focused else self._name))
         self._isolate_btn.on_click(lambda event: self.on_isolate())
+        self._update_btn.on_click(lambda event: self.on_update(self._name, self._latest))
 
         for column in (self._package, self._environment):
             column.param.update(margin=(14, 18), sizing_mode="stretch_width")
@@ -276,8 +324,10 @@ class DetailsPanel(pn.viewable.Viewer):
         stale_months: int = 0,
     ) -> None:
         self._name, self._focused = info["name"], focused
+        # A preview of the newest version replaces the button with the change chip.
+        upgradable = newer_available(info) and not info.get("change")
+        self._latest = info.get("latest") if upgradable else None
         stale = is_stale(info.get("released"), stale_months)
-        was = f" from {info['old_version']}" if info.get("old_version") else ""
         chips = {
             self._version_chip: info.get("version") or "",
             self._channel_chip: info.get("channel") or "",
@@ -285,8 +335,8 @@ class DetailsPanel(pn.viewable.Viewer):
             # Shown whenever a newer version exists; the graph's double border may be limited
             # to the packages that were asked for.
             self._latest_chip: f"↑ {info['latest']} available" if newer_available(info) else "",
-            self._change_chip: f"preview: {info['change']}{was}" if info.get("change") else "",
-            self._stale_chip: f"no release in {stale_months}+ months" if stale else "",
+            self._change_chip: change_text(info),
+            self._stale_chip: f"stale ({stale_months}+ months)" if stale else "",
         }
         rows = [
             (
@@ -315,6 +365,10 @@ class DetailsPanel(pn.viewable.Viewer):
         ]
         with pn.io.hold():
             self.title.object = info["name"]
+            self._update_btn.param.update(
+                label=f"Update to {self._latest}" if self._latest else "Update",
+                visible=bool(self._latest) and self.can_update,
+            )
             for widget, label in chips.items():
                 widget.param.update(label=label or widget.label, visible=bool(label))
             self._depends_head.object = heading(
@@ -335,14 +389,10 @@ class DetailsPanel(pn.viewable.Viewer):
                 }
                 for c in copies
             ]
-            self._copies_head.visible = self.copies.visible = native
+            self._copies_section.visible = native
             # A vendored library's dependents are exactly its copies, listed above.
-            self._depends_head.visible = self.depends.visible = (
-                highlight != "whoneeds" and not native
-            )
-            self._whoneeds_head.visible = self.whoneeds.visible = (
-                highlight != "depends" and not native
-            )
+            self._depends_section.visible = highlight != "whoneeds" and not native
+            self._whoneeds_section.visible = highlight != "depends" and not native
             self.tree.object = f'<pre class="tree">{html.escape(tree)}</pre>'
             self._focus_btn.param.update(
                 label="Clear focus" if focused else "Focus",
@@ -384,17 +434,17 @@ class DetailsPanel(pn.viewable.Viewer):
                 if d.get("kind") == "native" and d.get("vendored_by", 0) > 1
             }
             self.dupes.items = PackageList.ranked(dupes, limit=8)
-            self._dupes_head.visible = self.dupes.visible = bool(dupes)
+            self._dupes_section.visible = bool(dupes)
             if any("released" in d for _, d in graph.nodes(data=True)):
                 old = stale(full, stale_months)
                 tiles = (*tiles[:3], (len(old), f"stale ({stale_months}+ months)"))
-                self._stale_head.visible = self.stale.visible = bool(old)
+                self._stale_section.visible = bool(old)
                 self.stale.items = sorted(
                     ({"name": n, "value": graph.nodes[n]["released"]} for n in old),
                     key=lambda row: row["value"],
                 )[:8]
             else:
-                self._stale_head.visible = self.stale.visible = False
+                self._stale_section.visible = False
             self._env_title.object = name
             self._env_meta.object = f'<div class="meta">{html.escape(meta)}</div>'
             self._tiles.object = (

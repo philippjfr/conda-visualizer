@@ -8,6 +8,7 @@ from conda_visualizer import app as app_module
 from conda_visualizer.app import Explorer
 from conda_visualizer.cli import main
 from conda_visualizer.component import CytoscapeGraph
+from conda_visualizer.details_panel import change_text
 from conda_visualizer.export import export_html
 from conda_visualizer.sources import load
 
@@ -97,7 +98,7 @@ def test_sidebar_depth_and_direction(prefix):
     assert explorer.depth == 0
     explorer.direction = "depends"
     assert explorer._graph.highlight == "depends"
-    assert not explorer._details.whoneeds.visible
+    assert not explorer._details._whoneeds_section.visible
 
 
 def test_explorer_dblclick_focuses(prefix):
@@ -301,7 +302,48 @@ def test_details_list_vendored_copies(venv):
     details = explorer._details
     assert details.dupes.items[0]["name"] == "libgfortran"
     explorer._graph.selected = "libgfortran"
-    assert details.copies.visible and not details.depends.visible
+    assert details._copies_section.visible and not details._depends_section.visible
     assert [i["name"] for i in details.copies.items] == ["numpy", "scipy"]
     assert details.copies.items[0]["value"].startswith("5.0.0 · numpy.libs/")
     assert "2 in 2 packages (2 distinct files)" in details.meta.object
+
+
+@pytest.mark.parametrize(
+    ("info", "expected"),
+    [
+        ({"change": "upgrade", "old_version": "2.1.0", "version": "2.3.1"}, "2.1.0 → 2.3.1"),
+        ({"change": "downgrade", "old_version": "2.3", "version": "2.1"}, "2.3 → 2.1"),
+        ({"change": "add", "version": "1.0"}, "added"),
+        ({"change": "remove", "version": "1.0"}, "removed"),
+        ({"change": "rebuild", "version": "1.0"}, "rebuilt"),
+        ({}, ""),
+    ],
+)
+def test_change_chip_is_short(info, expected):
+    assert change_text(info) == expected
+
+
+def test_update_button_previews_the_newest_version(prefix, monkeypatch):
+    explorer = Explorer(source=str(prefix))
+    details = explorer._details
+    calls = []
+    monkeypatch.setattr(
+        explorer, "_preview_update", lambda name, version: calls.append((name, version))
+    )
+    details.on_update = explorer._preview_update
+    full = explorer.full.copy()
+    full.graph.nodes["lib"].update(latest="9.0")
+    explorer.full = full
+    explorer._graph.selected = "lib"
+    assert details._update_btn.visible == details.can_update
+    if not details.can_update:
+        pytest.skip("previews need py-rattler")
+    assert details._update_btn.label == "Update to 9.0"
+    details._update_btn.clicks += 1
+    assert calls == [("lib", "9.0")]
+    # While previewed, the change chip replaces the button.
+    full = explorer.full.copy()
+    full.graph.nodes["lib"].update(change="upgrade", old_version="1.5", version="9.0")
+    explorer.full = full
+    assert not details._update_btn.visible
+    assert details._change_chip.label == "1.5 → 9.0"

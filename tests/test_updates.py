@@ -1,4 +1,5 @@
 import asyncio
+import gzip
 import io
 import json
 from datetime import date
@@ -444,6 +445,10 @@ def test_pypi_lookup_reads_the_json_api(monkeypatch):
     }
 
     class Response(io.BytesIO):
+        def __init__(self, body, encoding=None):
+            super().__init__(body)
+            self.headers = {"Content-Encoding": encoding} if encoding else {}
+
         def __enter__(self):
             return self
 
@@ -452,16 +457,21 @@ def test_pypi_lookup_reads_the_json_api(monkeypatch):
 
     seen = []
 
-    def urlopen(url, timeout):
-        seen.append(url)
-        if "missing" in url:
+    def urlopen(request, timeout):
+        seen.append((request.full_url, request.get_header("Accept-encoding")))
+        if "missing" in request.full_url:
             raise OSError("404")
-        return Response(json.dumps(payload).encode())
+        body = json.dumps(payload).encode()
+        # PyPI compresses when asked; one plain answer checks that both are read.
+        if "plain" in request.full_url:
+            return Response(body)
+        return Response(gzip.compress(body), "gzip")
 
     monkeypatch.setattr(updates.urllib.request, "urlopen", urlopen)
-    found = updates.fetch_pypi(["requests", "missing"])
-    assert found == {"requests": {"version": "2.0", "released": "2024-04-01"}}
-    assert "https://pypi.org/pypi/requests/json" in seen
+    found = updates.fetch_pypi(["requests", "plain", "missing"])
+    expected = {"version": "2.0", "released": "2024-04-01"}
+    assert found == {"requests": expected, "plain": expected}
+    assert ("https://pypi.org/pypi/requests/json", "gzip") in seen
 
 
 def test_released_survives_dot_round_trip(dated_channel, monkeypatch):

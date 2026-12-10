@@ -160,8 +160,11 @@ class UpdatesPanel(pn.viewable.Viewer):
             sizing_mode="stretch_width",
         )
         # Shown in the selected package's details, so the package itself needs no picker.
+        # Toggled through a wrapper: Panel's HTML pane fails when its own ``visible``
+        # changes before it has rendered, as in a tab that was never opened.
+        self._package_hint_box = pmui.Column(self._package_hint, margin=0)
         self.package_controls = pmui.Column(
-            self._package_hint,
+            self._package_hint_box,
             self._version,
             self._preview,
             self._package_status,
@@ -206,7 +209,7 @@ class UpdatesPanel(pn.viewable.Viewer):
         different = self.version is not None and self.version != self._installed_version()
         self._preview.disabled = not (ready and self.package and different)
         self._clear.disabled = self.plan is None
-        self._package_hint.visible = not ready
+        self._package_hint_box.visible = not ready
         self._preview.visible = self._version.visible = ready
 
     def _say(self, text: str, severity: str = "info", alert=None) -> None:
@@ -386,6 +389,10 @@ class UpdatesPanel(pn.viewable.Viewer):
     async def check_latest_async(self) -> None:
         """Look up the newest versions without blocking the session; used on load."""
         await self._run(self._check, self._fetch, self._apply_availability)
+
+    async def preview_async(self) -> None:
+        """Preview the selected package's chosen version without blocking the session."""
+        await self._on_preview(None)
 
     async def _on_preview(self, event):
         package, version = self.package, self.version
