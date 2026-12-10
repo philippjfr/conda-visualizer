@@ -11,6 +11,7 @@ requires-python = ">=3.11"
 license = "BSD-3-Clause"
 dependencies = [
   "networkx>=3",
+  "pandas",
   "panel>=1.8",
   "panel-material-ui>=0.10",
   "param>=2",

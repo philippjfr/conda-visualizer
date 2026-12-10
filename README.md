@@ -2,7 +2,9 @@
 
 Interactive dependency graphs for conda environments, built with [Panel](https://panel.holoviz.org) and [Cytoscape.js](https://js.cytoscape.org).
 
-It reads an installed prefix, a `pixi.lock`, a `conda-lock.yml`, an explicit lockfile, an `environment.yml` (solved with py-rattler) or a DOT file, and renders a graph you can search, highlight, isolate and export.
+It reads an installed conda prefix, a plain pip virtualenv, a `pixi.lock`, a `conda-lock.yml`, an explicit lockfile, an `environment.yml` or `conda env export` file (solved with py-rattler) or a DOT file, and renders a graph you can search, highlight, isolate and export.
+
+Graphs up to 300 packages and 800 dependencies are laid out with ELK, with the installed packages at the bottom and their dependencies above them; larger ones use an organic (fcose) layout that stays readable at that size. Selecting a package opens its details next to the graph: version, channel, build, what it depends on and what needs it, its dependency tree and the versions it could switch to.
 
 ## Usage
 
@@ -13,22 +15,29 @@ conda-visualizer convert SOURCE -o graph.dot       # DOT (or .json)
 conda-visualizer leaves|cycles|depends|whoneeds -p PREFIX   # conda-tree style queries
 ```
 
+## Vendored libraries
+
+Wheels bundle the shared libraries they need instead of declaring them, so two packages can each carry their own libgfortran or libxcb. For packages installed with pip, in a conda prefix or a virtualenv, each bundled library becomes one node linked from every package that bundles it, as if it had been declared. Its details list each copy with the package, version and path, and libraries bundled more than once get a double border and appear in the environment summary. Lockfiles carry no file lists, so this needs an installed environment.
+
 ## Newer versions and version changes
 
-The app's Versions section asks the environment's channels (read from the installed package URLs, so it works for prefixes and lockfiles) for every available version. Packages with a newer one get a double border and `1.2 ↑ 1.5` under their name; pre-releases are ignored.
+When the app loads an environment it looks up every available version in the background: conda packages on the environment's channels (read from the installed package URLs, so it works for prefixes and lockfiles), pip packages on PyPI. Packages with a newer version get a double border and `1.2 ↑ 1.5` under their name; pre-releases are ignored. Refresh in the sidebar's Versions section, or in a package's Versions tab, looks them up again.
 
-Pick a package and a version and press Preview change to re-solve the environment with that package pinned. Every other package stays where it is unless the solver has to move it. The graph then fills upgraded packages green, downgraded ones lilac, new ones bright green, rebuilds grey and shows removed ones dashed, fading everything the change does not touch. Select a package to see its normal relations again. The Changes tab lists them. Preview updating everything solves without keeping the installed versions. Requested packages keep their original spec (for example `python=3.12`), except the one you pin.
+Packages whose newest release is older than a threshold (24 months by default, set under Display) turn red, as projects that may no longer be maintained.
+
+Select a package and press Update to its newest version, or pick a version in its Versions tab and press Preview change, to re-solve the environment with that package pinned. Every other package stays where it is unless the solver has to move it. The graph then fills upgraded packages green, downgraded ones lilac, new ones bright green, rebuilds grey and shows removed ones dashed, fading everything the change does not touch. Select a package to see its normal relations again. The Changes tab lists them. Requested packages keep their original spec (for example `python=3.12`), except the one you pin.
 
 The same is available from the command line:
 
 ```bash
 conda-visualizer outdated -p PREFIX                  # newer versions
+conda-visualizer stale -p PREFIX --months 24         # no release in two years
 conda-visualizer plan -p PREFIX lib=2.0              # what switching lib to 2.0 changes
 conda-visualizer plan -p PREFIX --update-all
 conda-visualizer convert PREFIX --latest --set lib=2.0 -o graph.html
 ```
 
-Lookups use py-rattler and need network access to the channels. "Newest" means the newest version in the channel for the platform; the solver decides whether it is compatible with the rest of the environment. PyPI packages are not checked.
+Lookups use py-rattler for conda packages and the PyPI JSON API for pip packages, and need network access. "Newest" means the newest version in the channel for the platform, or on PyPI; the solver decides whether it is compatible with the rest of the environment. Previews only re-solve conda packages.
 
 The exported HTML needs no Python server. Search, highlighting, isolation, layout switching and PNG/SVG export run in the browser. Cytoscape is embedded from the compiled bundle in the wheel. Bokeh and Panel load from their CDNs unless `--inline` is passed, which leaves only the brand fonts (Inter, Space Grotesk, Space Mono) on Google Fonts, with Arial as the offline fallback.
 
