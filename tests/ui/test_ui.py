@@ -828,3 +828,24 @@ def test_details_chips_wrap_inside_the_panel(page, prefix, monkeypatch):
         if button.is_visible():
             b = button.bounding_box()
             assert b["x"] + b["width"] <= box["x"] + box["width"]
+
+
+def test_versions_tab_lists_outdated_packages_and_selects(page, prefix, monkeypatch):
+    from conda_visualizer.updates import Availability, with_availability
+
+    monkeypatch.setattr(app_module, "discovered_environments", lambda: {})
+    explorer = Explorer(source=str(prefix))
+    explorer.full = with_availability(
+        explorer.full, Availability(versions={"lib": ["2.1", "2.0", "1.5"], "base": ["0.1"]})
+    )
+    serve_component(page, explorer)
+    wait_for_nodes(page, len(explorer.view))
+    page.get_by_role("tab", name="Freshness (1)").click()
+    expect(page.get_by_text("2 behind")).to_be_visible()
+    # Up-to-date packages are hidden until the switch is turned off.
+    expect(page.locator(".tabulator-cell", has_text="base")).to_have_count(0)
+    page.get_by_text("Hide up-to-date").click()
+    expect(page.locator(".tabulator-cell[tabulator-field=name]", has_text="base")).to_be_visible()
+    page.locator(".tabulator-cell[tabulator-field=name]", has_text="lib").first.click()
+    wait_until(lambda: explorer._graph.selected == "lib", page)
+    expect(page.get_by_role("tab", name="Graph")).to_have_attribute("aria-selected", "true")

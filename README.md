@@ -25,6 +25,8 @@ When the app loads an environment it looks up every available version in the bac
 
 Packages whose newest release is older than a threshold (24 months by default, set under Display) turn red, as projects that may no longer be maintained.
 
+The Freshness tab lists every conda and pip package with its installed and newest version, how many releases it is behind, when the newest one came out, whether it is stale, and whether it was asked for directly or pulled in. It starts with the most outdated packages and hides the up-to-date ones; switches hide transitive, conda or pip packages, or show only stale ones. Clicking a name selects the package in the graph.
+
 Select a package and press Update to its newest version, or pick a version in its Versions tab and press Preview change, to re-solve the environment with that package pinned. Every other package stays where it is unless the solver has to move it. The graph then fills upgraded packages green, downgraded ones lilac, new ones bright green, rebuilds grey and shows removed ones dashed, fading everything the change does not touch. Select a package to see its normal relations again. The Changes tab lists them. Requested packages keep their original spec (for example `python=3.12`), except the one you pin.
 
 The same is available from the command line:

@@ -34,6 +34,8 @@ NODE_FIELDS = (
     "outdated",
     # ISO date of the newest upstream release, from the channel or PyPI.
     "released",
+    # How many releases are newer than the installed version.
+    "behind",
     "change",
     "old_version",
     "old_build",

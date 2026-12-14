@@ -119,6 +119,21 @@ class Availability:
         found = self.versions.get(name)
         return found[0] if found else None
 
+    def behind(self, name: str, current: str | None, newer=None) -> int | None:
+        """How many releases are newer than ``current``; None when unknown.
+
+        ``newer(a, b)`` says whether ``a`` is newer than ``b``, for versions that are no
+        longer listed (yanked, or from another channel).
+        """
+        found = self.versions.get(name)
+        if not found or not current:
+            return None
+        if current in found:
+            return found.index(current)
+        if newer is None:
+            return None
+        return sum(1 for version in found if newer(version, current))
+
     def choices(self, name: str, current: str | None = None) -> list[str]:
         """Versions to offer for ``name``, always including the installed one."""
         found = list(self.versions.get(name, []))
@@ -145,7 +160,7 @@ def fetch_availability(
     if not names:
         pypi = pending.result()
         return Availability(
-            versions={n: [i["version"]] for n, i in pypi.items()},
+            versions={n: i.get("versions") or [i["version"]] for n, i in pypi.items()},
             released={n: i["released"] for n, i in pypi.items() if i["released"]},
             channels=channels,
             platform=platform,
@@ -190,7 +205,7 @@ def fetch_availability(
         if stamp:
             released[name] = stamp.date().isoformat()
     for name, info in pending.result().items():
-        versions[name] = [info["version"]]
+        versions[name] = info.get("versions") or [info["version"]]
         if info["released"]:
             released[name] = info["released"]
     return Availability(versions=versions, channels=channels, platform=platform, released=released)
@@ -220,7 +235,29 @@ def _pypi_latest(name: str, timeout: float = 15) -> dict | None:
     version = data.get("info", {}).get("version")
     uploads = [f.get("upload_time_iso_8601") or f.get("upload_time") for f in data.get("urls", [])]
     uploads = [u for u in uploads if u]
-    return {"version": version, "released": min(uploads)[:10] if uploads else None}
+    return {
+        "version": version,
+        "released": min(uploads)[:10] if uploads else None,
+        "versions": _pypi_releases(data.get("releases") or {}, version),
+    }
+
+
+def _pypi_releases(releases: dict, latest: str | None) -> list[str]:
+    """Final releases, newest first: the count before a version is how far behind it is."""
+    found = []
+    for name, files in releases.items():
+        try:
+            parsed = Version(name)
+        except InvalidVersion:
+            continue
+        if parsed.is_prerelease or parsed.is_devrelease:
+            continue
+        # Fully yanked releases are not ones anybody could upgrade to.
+        if files and all(f.get("yanked") for f in files):
+            continue
+        found.append((parsed, name))
+    ordered = [name for _, name in sorted(found, reverse=True)]
+    return ordered or ([latest] if latest else [])
 
 
 def fetch_pypi(names: list[str]) -> dict[str, dict]:
@@ -245,7 +282,7 @@ def with_availability(
     wanted = set(requested_specs(out)) if requested_only else None
     nodes = {**_conda_nodes(out), **_pypi_nodes(out)}
     for name, data in nodes.items():
-        for key in ("latest", "outdated", "released"):
+        for key in ("latest", "outdated", "released", "behind"):
             data.pop(key, None)
         if name in availability.released:
             data["released"] = availability.released[name]
@@ -253,10 +290,21 @@ def with_availability(
         if not latest:
             continue
         data["latest"] = latest
+        pypi = data["kind"] == "pypi"
+        data["behind"] = availability.behind(
+            name,
+            data.get("version"),
+            (lambda a, b: _pep440_newer(b, a)) if pypi else _conda_newer,
+        )
         # requested_specs only covers conda packages; a pip package counts when it was asked for.
         asked = data.get("requested") if data["kind"] == "pypi" else name in (wanted or ())
         data["outdated"] = newer_available(data) and (wanted is None or bool(asked))
     return out
+
+
+def _conda_newer(a: str, b: str) -> bool:
+    va, vb = _version(a), _version(b)
+    return bool(va is not None and vb is not None and va > vb)
 
 
 def _pep440_newer(current: str | None, latest: str) -> bool:

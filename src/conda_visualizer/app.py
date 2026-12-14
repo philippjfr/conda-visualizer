@@ -39,6 +39,7 @@ from conda_visualizer.theme import (
     THEME_CONFIG,
 )
 from conda_visualizer.updates_panel import UpdatesPanel
+from conda_visualizer.versions_view import VersionsView
 
 pn.extension(
     "tabulator",
@@ -170,6 +171,7 @@ class Explorer(pn.viewable.Viewer):
         self._table = pn.widgets.Tabulator(pd.DataFrame(), **table)
         self._leaves = pn.widgets.Tabulator(pd.DataFrame(), **table)
         self._cycles = pn.pane.Markdown(sizing_mode="stretch_width")
+        self._versions_view = VersionsView()
         self._updates = UpdatesPanel()
         self._updates.table.param.update(
             sizing_mode="stretch_width", height=None, styles={"height": "calc(100vh - 150px)"}
@@ -450,6 +452,7 @@ class Explorer(pn.viewable.Viewer):
         tabs = [
             ("Graph", graph_view),
             ("Packages", self._table),
+            ("Freshness", self._versions_view),
             ("Leaves", self._leaves),
             *([("Changes", self._updates.table)] if rattler else []),
             ("Cycles", self._cycles),
@@ -476,6 +479,9 @@ class Explorer(pn.viewable.Viewer):
         self._export.on_click(self._on_export)
         self._graph.on_dblclick(self._on_dblclick)
         self._graph.param.watch(self._update_details, ["selected", "highlight", "stale_months"])
+        self._graph.param.watch(
+            lambda event: self._versions_view.update(self.full, event.new), "stale_months"
+        )
         self._graph.param.watch(self._on_isolated, "isolated")
         self._graph.param.watch(self._sync_layout_controls, "layout")
         self._depth.param.watch(self._on_depth_slider, "value_throttled")
@@ -488,6 +494,7 @@ class Explorer(pn.viewable.Viewer):
         self._details.on_close = lambda: setattr(self._graph, "selected", None)
         self._details.on_update = self._preview_update
         self._table.on_click(self._on_row_click)
+        self._versions_view.on_select = self.go_to
         self._updates.table.on_click(self._on_row_click)
         self._updates.param.watch(self._on_current, "current")
         self._updates.param.watch(self._on_plan, "plan")
@@ -689,6 +696,7 @@ class Explorer(pn.viewable.Viewer):
 
     def _update_tables(self, full, view):
         self._table.value = pd.DataFrame(view.records())
+        self._versions_view.update(full, self._graph.stale_months)
         leaves = [r for r in full.records() if r["dependents"] == 0]
         self._leaves.value = pd.DataFrame(leaves)
         cycles = full.cycles()
@@ -697,7 +705,10 @@ class Explorer(pn.viewable.Viewer):
             if cycles
             else "No dependency cycles."
         )
+        behind = sum(1 for _, d in full.graph.nodes(data=True) if (d.get("behind") or 0) > 0)
         counts = {"Packages": len(view), "Leaves": len(leaves), "Cycles": len(cycles)}
+        if behind:
+            counts["Freshness"] = behind
         self._tabs._names = [f"{t} ({counts[t]})" if t in counts else t for t in self._tab_titles]
 
     def _update_details(self, *_):
