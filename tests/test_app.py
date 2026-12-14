@@ -245,7 +245,7 @@ def test_version_tools_hidden_without_rattler(monkeypatch, prefix):
     explorer = Explorer(source=str(prefix))
     assert explorer._accordion._names == ["Filters", "Display"]
     assert not explorer._latest.visible
-    assert explorer._tab_titles == ["Graph", "Packages", "Leaves", "Cycles"]
+    assert explorer._tab_titles == ["Graph", "Packages", "Freshness", "Leaves", "Cycles"]
     assert explorer._details.tabs._names == ["Relations", "Tree"]
 
 

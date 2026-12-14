@@ -469,7 +469,7 @@ def test_pypi_lookup_reads_the_json_api(monkeypatch):
 
     monkeypatch.setattr(updates.urllib.request, "urlopen", urlopen)
     found = updates.fetch_pypi(["requests", "plain", "missing"])
-    expected = {"version": "2.0", "released": "2024-04-01"}
+    expected = {"version": "2.0", "released": "2024-04-01", "versions": ["2.0"]}
     assert found == {"requests": expected, "plain": expected}
     assert ("https://pypi.org/pypi/requests/json", "gzip") in seen
 
